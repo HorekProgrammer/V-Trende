@@ -52,10 +52,43 @@ class TrackerHTTPError(RuntimeError):
         self.status = status
 
 
+class TrackerProxyRoute:
+    """Keep one preferred route for a run and switch to backup at most once."""
+
+    def __init__(self):
+        self.primary = os.getenv("TWITCHTRACKER_PROXY", "").strip()
+        self.backup = os.getenv("TWITCHTRACKER_PROXY_BACKUP", "").strip()
+        self.active = self.primary
+        self.lock = Lock()
+
+    def switch_to_backup(self, failed_proxy: str, reason: str) -> bool:
+        with self.lock:
+            if not self.backup or failed_proxy == self.backup:
+                return False
+            if self.active != self.backup:
+                self.active = self.backup
+                print(f"TwitchTracker: switching to backup proxy ({reason}).", flush=True)
+            return True
+
+
+def _retry_after_seconds(header: str | None) -> float:
+    if not header:
+        return 0.0
+    try:
+        delay = float(header)
+    except ValueError:
+        try:
+            delay = parsedate_to_datetime(header).timestamp() - time()
+        except (ValueError, OverflowError, OSError):
+            return 0.0
+    return max(0.0, delay) if math.isfinite(delay) else 0.0
+
+
 class ChannelRequests:
     """Share the tracker cooldown and measurements across channel workers."""
 
-    def __init__(self):
+    def __init__(self, route: TrackerProxyRoute | None = None):
+        self.route = route if route is not None else TrackerProxyRoute()
         self.lock = Lock()
         self.resume_at = 0.0
         self.backoff = 0
@@ -85,16 +118,7 @@ class ChannelRequests:
                 delay = RATE_LIMIT_DELAY_SECONDS * (2 ** min(self.backoff, 2))
                 self.backoff += 1
                 self.resume_at = now + delay
-            if retry_after:
-                try:
-                    delay = float(retry_after)
-                except ValueError:
-                    try:
-                        delay = parsedate_to_datetime(retry_after).timestamp() - time()
-                    except (ValueError, OverflowError, OSError):
-                        return
-                if math.isfinite(delay) and delay > 0:
-                    self.resume_at = max(self.resume_at, now + delay)
+            self.resume_at = max(self.resume_at, now + _retry_after_seconds(retry_after))
 
     def record(self, stage: str, elapsed: float):
         with self.lock:
@@ -254,11 +278,18 @@ def _read(
     *,
     rate_limit_retries: int = RATE_LIMIT_RETRIES,
     channel_requests: ChannelRequests | None = None,
+    route: TrackerProxyRoute | None = None,
 ) -> str:
-    for attempt in range(rate_limit_retries + 1):
+    if channel_requests is not None:
+        route = channel_requests.route
+    if route is None:
+        route = TrackerProxyRoute()
+    is_tracker = urlparse(request.full_url).hostname == "twitchtracker.com"
+    attempt = 0
+    while True:
+        proxy = route.active if is_tracker else ""
         try:
-            proxy = (os.getenv("TWITCHTRACKER_PROXY") or "").strip()
-            if proxy and urlparse(request.full_url).hostname == "twitchtracker.com":
+            if proxy:
                 response_context = build_opener(
                     ProxyHandler({"http": proxy, "https": proxy})
                 ).open(request, timeout=timeout)
@@ -270,30 +301,40 @@ def _read(
             status = error.code
             retry_after = error.headers.get("Retry-After") if error.headers else None
             error.close()
-            if status == 429 and channel_requests is not None:
-                channel_requests.throttle(retry_after)
-            if status == 429 and attempt < rate_limit_retries:
-                try:
-                    delay = max(float(retry_after), 1) if retry_after is not None else 0
-                except ValueError:
-                    delay = 0
-                sleep(delay or RATE_LIMIT_DELAY_SECONDS * (2 ** attempt))
-                continue
+            if status == 429:
+                if channel_requests is not None:
+                    channel_requests.throttle(retry_after)
+                if is_tracker:
+                    route.switch_to_backup(proxy, "HTTP 429")
+                if attempt < rate_limit_retries:
+                    delay = _retry_after_seconds(retry_after) or RATE_LIMIT_DELAY_SECONDS * (2 ** attempt)
+                    sleep(delay)
+                    attempt += 1
+                    continue
+            elif is_tracker and (status == 407 or status == 403 and request.get_method() == "GET"):
+                if route.switch_to_backup(proxy, f"HTTP {status}"):
+                    if channel_requests is not None:
+                        channel_requests.wait()
+                    continue
             raise TrackerHTTPError(status, context) from None
         except (URLError, OSError):
+            if is_tracker and route.switch_to_backup(proxy, "network failure"):
+                if channel_requests is not None:
+                    channel_requests.wait()
+                continue
             raise RuntimeError(f"TwitchTracker: ошибка сети или таймаут ({context}).") from None
         except UnicodeError:
             raise RuntimeError(f"TwitchTracker: некорректная кодировка страницы ({context}).") from None
-    raise RuntimeError(f"TwitchTracker: превышено число повторов ({context}).")
 
 
-def _fetch_ranking_page(page: int, timeout: float) -> list[dict]:
+def _fetch_ranking_page(page: int, timeout: float, route: TrackerProxyRoute | None = None) -> list[dict]:
+    route = route if route is not None else TrackerProxyRoute()
     request = Request(_page_url(page), headers=_HEADERS)
     expected_start = (page - 1) * PAGE_SIZE + 1
     try:
-        html = _read(request, timeout, f"страница рейтинга {page}")
+        html = _read(request, timeout, f"страница рейтинга {page}", route=route)
     except RuntimeError as error:
-        if "HTTP 403" not in str(error) and not os.getenv("TWITCHTRACKER_PROXY"):
+        if "HTTP 403" not in str(error) and not route.active:
             raise
         markdown = fetch_page_markdown(request.full_url, timeout=timeout)
         return parse_ranking_markdown(markdown, expected_start=expected_start)
@@ -526,18 +567,19 @@ def _validate_arguments(limit, timeout) -> None:
         raise ValueError("timeout должен быть положительным конечным числом.")
 
 
-def _fetch_ranking(limit: int, timeout: float) -> list[dict]:
+def _fetch_ranking(limit: int, timeout: float, route: TrackerProxyRoute | None = None) -> list[dict]:
+    route = route if route is not None else TrackerProxyRoute()
     ranking = []
     for page in range(1, math.ceil(limit / PAGE_SIZE) + 1):
-        entries = _fetch_ranking_page(page, timeout)
+        entries = _fetch_ranking_page(page, timeout, route)
         if len(entries) != PAGE_SIZE:
             raise RuntimeError("TwitchTracker: страница рейтинга загружена не полностью.")
         ranking.extend(entries)
     return ranking[:limit]
 
 
-def _fetch_candidates(limit: int, timeout: float) -> list[dict]:
-    result = _fetch_ranking(limit, timeout)
+def _fetch_candidates(limit: int, timeout: float, route: TrackerProxyRoute | None = None) -> list[dict]:
+    result = _fetch_ranking(limit, timeout, route)
     if limit != MAX_CHANNELS:
         return result
     known = {entry["_slug"].lower() for entry in result}
@@ -556,8 +598,8 @@ def _fetch_candidates(limit: int, timeout: float) -> list[dict]:
     return result
 
 
-def _fetch_personal_candidates(limit: int, timeout: float) -> list[dict]:
-    candidates = _fetch_candidates(limit, timeout)
+def _fetch_personal_candidates(limit: int, timeout: float, route: TrackerProxyRoute | None = None) -> list[dict]:
+    candidates = _fetch_candidates(limit, timeout, route)
     classifications = classify_channels(candidates, timeout=timeout)
     result = []
     for entry in candidates:
@@ -600,8 +642,8 @@ def _save_stats_cache(path: Path, cache: dict[str, dict]) -> None:
     temporary.replace(path)
 
 
-def _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache):
-    requests = ChannelRequests()
+def _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache, route):
+    requests = ChannelRequests(route)
     started = False
     start_time = monotonic()
     try:
@@ -649,7 +691,8 @@ def get_russian_twitch_ranking(
     cache_path: Path | None = None,
 ) -> list[dict]:
     _validate_arguments(limit, timeout)
-    ranking = _fetch_personal_candidates(limit, timeout)
+    route = TrackerProxyRoute()
+    ranking = _fetch_personal_candidates(limit, timeout, route)
     cache = _load_stats_cache(cache_path) if cache_path is not None else {}
 
     stats_by_slug = {}
@@ -669,7 +712,7 @@ def get_russian_twitch_ranking(
             stats_by_slug[slug] = stats
 
     if missing:
-        _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache)
+        _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache, route)
 
     result = []
     for entry in ranking:

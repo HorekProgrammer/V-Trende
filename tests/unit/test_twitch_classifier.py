@@ -111,7 +111,7 @@ class TwitchClassifierTests(unittest.TestCase):
         ranking = _fetch_personal_candidates(3, 30)
 
         self.assertEqual([item["_slug"] for item in ranking], ["channel_2", "channel_3"])
-        fetch_candidates.assert_called_once_with(3, 30)
+        fetch_candidates.assert_called_once_with(3, 30, None)
 
 
 if __name__ == "__main__":

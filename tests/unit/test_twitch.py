@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, call, patch
 from urllib.error import HTTPError, URLError
+from urllib.request import Request
 
 from parser.twitch import (
     get_russian_twitch_ranking,
@@ -16,10 +17,12 @@ from parser.twitch.twitch_parser import (
     RANKING_URL,
     ChannelRequests,
     TrackerHTTPError,
+    TrackerProxyRoute,
     _channel_bootstrap,
     _fetch_candidates,
     _fetch_channel_stats,
     _fetch_ranking_page,
+    _read,
     parse_ranking_markdown,
     parse_weekly_stats_markdown,
 )
@@ -174,6 +177,55 @@ class TwitchTests(unittest.TestCase):
         self.assertEqual(len(result), 50)
         build.return_value.open.assert_called_once()
         direct_open.assert_not_called()
+
+    @patch.dict(os.environ, {
+        "TWITCHTRACKER_PROXY": "http://primary.invalid:8080",
+        "TWITCHTRACKER_PROXY_BACKUP": "http://backup.invalid:8080",
+    })
+    @patch("parser.twitch.twitch_parser.build_opener")
+    def test_proxy_connection_failure_switches_for_rest_of_run(self, build):
+        primary, backup = MagicMock(), MagicMock()
+        primary.open.side_effect = URLError(OSError("Tunnel connection failed: 407"))
+        backup.open.side_effect = [response(page()), response(page(51))]
+        build.side_effect = [primary, backup, backup]
+        route = TrackerProxyRoute()
+        self.assertEqual(len(_fetch_ranking_page(1, 9, route)), 50)
+        self.assertEqual(len(_fetch_ranking_page(2, 9, route)), 50)
+        self.assertEqual(route.active, "http://backup.invalid:8080")
+        self.assertEqual(primary.open.call_count, 1)
+        self.assertEqual(backup.open.call_count, 2)
+
+    @patch.dict(os.environ, {
+        "TWITCHTRACKER_PROXY": "http://primary.invalid:8080",
+        "TWITCHTRACKER_PROXY_BACKUP": "http://backup.invalid:8080",
+    })
+    @patch("parser.twitch.twitch_parser.sleep")
+    @patch("parser.twitch.twitch_parser.build_opener")
+    def test_rank_switch_waits_for_retry_after(self, build, pause):
+        primary, backup = MagicMock(), MagicMock()
+        primary.open.side_effect = HTTPError(RANKING_URL, 429, "", {"Retry-After": "45"}, None)
+        def open_backup(*args, **kwargs):
+            pause.assert_called_once_with(45)
+            return response(page())
+
+        backup.open.side_effect = open_backup
+        build.side_effect = [primary, backup]
+        self.assertEqual(len(_fetch_ranking_page(1, 9)), 50)
+
+    @patch.dict(os.environ, {
+        "TWITCHTRACKER_PROXY": "http://primary.invalid:8080",
+        "TWITCHTRACKER_PROXY_BACKUP": "http://backup.invalid:8080",
+    })
+    @patch("parser.twitch.twitch_parser.build_opener")
+    def test_channel_rate_limit_preserves_worker_cooldown_after_switch(self, build):
+        build.return_value.open.side_effect = HTTPError(RANKING_URL, 429, "", {"Retry-After": "90"}, None)
+        requests = ChannelRequests()
+        with patch("parser.twitch.twitch_parser.monotonic", return_value=100):
+            with self.assertRaises(TrackerHTTPError):
+                _read(Request(RANKING_URL), 9, "channel", rate_limit_retries=0, channel_requests=requests)
+        self.assertEqual(requests.resume_at, 190)
+        self.assertEqual(requests.route.active, "http://backup.invalid:8080")
+        build.assert_called_once()
 
     def test_rejects_missing_invalid_and_nonsequential_rows(self):
         cases = [
