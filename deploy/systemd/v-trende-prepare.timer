@@ -1,0 +1,11 @@
+[Unit]
+Description=Prepare V-Trende weekly data every Sunday at 21:00 MSK
+
+[Timer]
+OnCalendar=Sun *-*-* 21:00:00 Europe/Moscow
+Persistent=true
+AccuracySec=1min
+Unit=v-trende-scheduler@prepare.service
+
+[Install]
+WantedBy=timers.target

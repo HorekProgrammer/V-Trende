@@ -3,13 +3,16 @@ import json
 import math
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from time import sleep
+from threading import Lock
+from time import monotonic, sleep, time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from parser.common.covers import twitch_avatar_url
@@ -31,6 +34,7 @@ HARDCODED_CHANNELS = (
 )
 PERIOD_DAYS = 7
 CHANNEL_DELAY_SECONDS = 1.0
+CHANNEL_WORKERS = 4
 RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_DELAY_SECONDS = 30
 CACHE_DIR = Path(__file__).resolve().parents[2] / "data" / "cache" / "twitch"
@@ -41,6 +45,69 @@ _HEADERS = {
     "Accept": "text/html",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
+
+class TrackerHTTPError(RuntimeError):
+    def __init__(self, status: int, context: str):
+        super().__init__(f"TwitchTracker: HTTP {status} ({context}).")
+        self.status = status
+
+
+class ChannelRequests:
+    """Share the tracker cooldown and measurements across channel workers."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.resume_at = 0.0
+        self.backoff = 0
+        self.next_request = 0.0
+        self.fragments = {}
+        self.timings = {}
+
+    def wait(self):
+        started = monotonic()
+        while True:
+            with self.lock:
+                now = monotonic()
+                delay = max(self.resume_at, self.next_request) - now
+                if delay <= 0:
+                    if self.backoff:
+                        self.next_request = now + 2 * CHANNEL_DELAY_SECONDS
+                    break
+            sleep(delay)
+        if now > started and now - started >= 0.01:
+            self.record("cooldown_wait", now - started)
+
+    def throttle(self, retry_after: str | None):
+        self.record("http_429", 0.0)
+        with self.lock:
+            now = monotonic()
+            if now >= self.resume_at:
+                delay = RATE_LIMIT_DELAY_SECONDS * (2 ** min(self.backoff, 2))
+                self.backoff += 1
+                self.resume_at = now + delay
+            if retry_after:
+                try:
+                    delay = float(retry_after)
+                except ValueError:
+                    try:
+                        delay = parsedate_to_datetime(retry_after).timestamp() - time()
+                    except (ValueError, OverflowError, OSError):
+                        return
+                if math.isfinite(delay) and delay > 0:
+                    self.resume_at = max(self.resume_at, now + delay)
+
+    def record(self, stage: str, elapsed: float):
+        with self.lock:
+            count, seconds = self.timings.get(stage, (0, 0.0))
+            self.timings[stage] = (count + 1, seconds + elapsed)
+
+    def read(self, request: Request, timeout: float, context: str, stage: str) -> str:
+        self.wait()
+        started = monotonic()
+        try:
+            return _read(request, timeout, context, rate_limit_retries=0, channel_requests=self)
+        finally:
+            self.record(stage, monotonic() - started)
 
 
 class _RankingParser(HTMLParser):
@@ -180,8 +247,15 @@ def _page_url(page: int) -> str:
     return RANKING_URL if page == 1 else f"{RANKING_URL}?{urlencode({'page': page})}"
 
 
-def _read(request: Request, timeout: float, context: str) -> str:
-    for attempt in range(RATE_LIMIT_RETRIES + 1):
+def _read(
+    request: Request,
+    timeout: float,
+    context: str,
+    *,
+    rate_limit_retries: int = RATE_LIMIT_RETRIES,
+    channel_requests: ChannelRequests | None = None,
+) -> str:
+    for attempt in range(rate_limit_retries + 1):
         try:
             proxy = (os.getenv("TWITCHTRACKER_PROXY") or "").strip()
             if proxy and urlparse(request.full_url).hostname == "twitchtracker.com":
@@ -196,14 +270,16 @@ def _read(request: Request, timeout: float, context: str) -> str:
             status = error.code
             retry_after = error.headers.get("Retry-After") if error.headers else None
             error.close()
-            if status == 429 and attempt < RATE_LIMIT_RETRIES:
+            if status == 429 and channel_requests is not None:
+                channel_requests.throttle(retry_after)
+            if status == 429 and attempt < rate_limit_retries:
                 try:
                     delay = max(float(retry_after), 1) if retry_after is not None else 0
                 except ValueError:
                     delay = 0
                 sleep(delay or RATE_LIMIT_DELAY_SECONDS * (2 ** attempt))
                 continue
-            raise RuntimeError(f"TwitchTracker: HTTP {status} ({context}).") from None
+            raise TrackerHTTPError(status, context) from None
         except (URLError, OSError):
             raise RuntimeError(f"TwitchTracker: ошибка сети или таймаут ({context}).") from None
         except UnicodeError:
@@ -372,18 +448,9 @@ def _channel_bootstrap(html: str, slug: str) -> tuple[int, str]:
     return channel_id, fragments_url
 
 
-def _fetch_channel_stats(slug: str, timeout: float) -> dict:
+def _fetch_fragment(slug: str, channel_id: int, fragments_url: str, timeout: float,
+                    requests: ChannelRequests) -> dict:
     profile_url = PROFILE_URL.format(channel=quote(slug))
-    profile_request = Request(profile_url, headers={**_HEADERS, "Referer": RANKING_URL})
-    try:
-        profile_html = _read(profile_request, timeout, f"канал {slug}")
-    except RuntimeError as error:
-        if "HTTP 403" not in str(error) and not os.getenv("TWITCHTRACKER_PROXY"):
-            raise
-        markdown = fetch_page_markdown(profile_url, timeout=timeout)
-        return parse_weekly_stats_markdown(markdown)
-    channel_id, fragments_url = _channel_bootstrap(profile_html, slug)
-
     body = urlencode({"id": channel_id}).encode("ascii")
     fragments_request = Request(
         fragments_url,
@@ -395,15 +462,61 @@ def _fetch_channel_stats(slug: str, timeout: float) -> dict:
         },
         method="POST",
     )
-    try:
-        fragments_html = _read(fragments_request, timeout, f"статистика канала {slug}")
-    except RuntimeError:
-        markdown = fetch_page_markdown(profile_url, timeout=timeout)
-        return parse_weekly_stats_markdown(markdown)
+    fragments_html = requests.read(fragments_request, timeout, f"статистика канала {slug}", "fragments")
     try:
         return parse_weekly_stats_html(fragments_html)
     except RuntimeError as error:
         raise RuntimeError(f"{error} Канал: {slug}.") from None
+
+
+def _fragment_expiry(url: str) -> int:
+    try:
+        return int(parse_qs(urlparse(url).query)["expires"][0])
+    except (KeyError, ValueError):
+        return 0
+
+
+def _fetch_channel_stats_from_tracker(slug: str, timeout: float, requests: ChannelRequests) -> dict:
+    cached = requests.fragments.get(slug)
+    if cached and _fragment_expiry(cached[1]) > time() + 5:
+        try:
+            stats = _fetch_fragment(slug, *cached, timeout, requests)
+            requests.record("profile_skipped", 0.0)
+            return stats
+        except TrackerHTTPError as error:
+            if error.status not in {400, 401, 403, 404, 410, 422}:
+                raise
+            # The signature can be rejected before its advertised expiry.
+
+    requests.fragments.pop(slug, None)
+    profile_url = PROFILE_URL.format(channel=quote(slug))
+    profile_request = Request(profile_url, headers={**_HEADERS, "Referer": RANKING_URL})
+    profile_html = requests.read(profile_request, timeout, f"канал {slug}", "profile")
+    try:
+        return parse_weekly_stats_html(profile_html)
+    except RuntimeError:
+        channel_id, fragments_url = _channel_bootstrap(profile_html, slug)
+    requests.fragments[slug] = (channel_id, fragments_url)
+    return _fetch_fragment(slug, channel_id, fragments_url, timeout, requests)
+
+
+def _fetch_channel_stats(slug: str, timeout: float, requests: ChannelRequests | None = None,
+                         *, retry: bool = False) -> dict:
+    requests = requests if requests is not None else ChannelRequests()
+    profile_url = PROFILE_URL.format(channel=quote(slug))
+    try:
+        return _fetch_channel_stats_from_tracker(slug, timeout, requests)
+    except RuntimeError as tracker_error:
+        if not retry and isinstance(tracker_error, TrackerHTTPError) and tracker_error.status == 429:
+            raise
+        started = monotonic()
+        try:
+            markdown = fetch_page_markdown(profile_url, timeout=timeout)
+            return parse_weekly_stats_markdown(markdown)
+        except RuntimeError as fallback_error:
+            raise RuntimeError(f"{tracker_error} Резервный источник: {fallback_error} Канал: {slug}.") from None
+        finally:
+            requests.record("fallback", monotonic() - started)
 
 
 def _validate_arguments(limit, timeout) -> None:
@@ -487,6 +600,48 @@ def _save_stats_cache(path: Path, cache: dict[str, dict]) -> None:
     temporary.replace(path)
 
 
+def _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache):
+    requests = ChannelRequests()
+    started = False
+    start_time = monotonic()
+    try:
+        with ThreadPoolExecutor(max_workers=CHANNEL_WORKERS) as executor:
+            for retry in (False, True):
+                errors = {}
+                for offset in range(0, len(missing), CHANNEL_WORKERS):
+                    futures = {}
+                    for slug in missing[offset:offset + CHANNEL_WORKERS]:
+                        if started:
+                            sleep(CHANNEL_DELAY_SECONDS)
+                        future = executor.submit(_fetch_channel_stats, slug, timeout, requests, retry=retry)
+                        futures[future] = slug
+                        started = True
+                    for future in as_completed(futures):
+                        slug = futures[future]
+                        try:
+                            stats = future.result()
+                        except RuntimeError as error:
+                            errors[slug] = error
+                            continue
+                        stats_by_slug[slug] = stats
+                        if cache_path is not None:
+                            cache[slug] = stats
+                            _save_stats_cache(cache_path, cache)
+                if not errors:
+                    return
+                missing = [slug for slug in missing if slug in errors]
+                if not retry:
+                    print(f"TwitchTracker: retrying {len(missing)} channels after first pass.", flush=True)
+        first = missing[0]
+        raise RuntimeError(f"TwitchTracker: {len(missing)} channels incomplete. {first}: {errors[first]}") from None
+    finally:
+        timings = ", ".join(
+            f"{stage}={count}/{seconds:.1f}s" for stage, (count, seconds) in sorted(requests.timings.items())
+        )
+        print(f"TwitchTracker: channel collection {monotonic() - start_time:.1f}s "
+              f"(counts/cumulative worker time: {timings or 'no requests'})", flush=True)
+
+
 def get_russian_twitch_ranking(
     limit: int = MAX_CHANNELS,
     *,
@@ -497,8 +652,9 @@ def get_russian_twitch_ranking(
     ranking = _fetch_personal_candidates(limit, timeout)
     cache = _load_stats_cache(cache_path) if cache_path is not None else {}
 
-    result = []
-    for index, entry in enumerate(ranking):
+    stats_by_slug = {}
+    missing = []
+    for entry in ranking:
         slug = entry["_slug"]
         stats = cache.get(slug)
         required = {
@@ -507,13 +663,18 @@ def get_russian_twitch_ranking(
         }
         if not isinstance(stats, dict) or not required.issubset(stats):
             stats = None
-        if stats is None and index:
-            sleep(CHANNEL_DELAY_SECONDS)
         if stats is None:
-            stats = _fetch_channel_stats(slug, timeout)
-            if cache_path is not None:
-                cache[slug] = stats
-                _save_stats_cache(cache_path, cache)
+            missing.append(slug)
+        else:
+            stats_by_slug[slug] = stats
+
+    if missing:
+        _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache)
+
+    result = []
+    for entry in ranking:
+        slug = entry["_slug"]
+        stats = stats_by_slug[slug]
         result.append({
             "position": len(result) + 1,
             "channel": entry["channel"],

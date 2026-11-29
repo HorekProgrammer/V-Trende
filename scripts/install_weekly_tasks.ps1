@@ -16,7 +16,7 @@ $prepareAction = New-ScheduledTaskAction `
     -Execute $python `
     -Argument "-m parser.scheduler prepare" `
     -WorkingDirectory $projectRoot
-$prepareTrigger = New-ScheduledTaskTrigger -Weekly -WeeksInterval 1 -DaysOfWeek Sunday -At "22:00"
+$prepareTrigger = New-ScheduledTaskTrigger -Weekly -WeeksInterval 1 -DaysOfWeek Sunday -At "21:00"
 $prepareSettings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
     -WakeToRun `
@@ -57,7 +57,7 @@ Register-ScheduledTask `
 
 Register-ScheduledTask `
     -TaskName "В Чарте Prepare Weekly Data" `
-    -Description "Sunday 22:00 MSK: collect parsers and Wordstat without publishing" `
+    -Description "Sunday 21:00 MSK: collect parsers and Wordstat without publishing" `
     -Action $prepareAction `
     -Trigger $prepareTrigger `
     -Settings $prepareSettings `
