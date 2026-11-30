@@ -1,5 +1,13 @@
-export function initialApiResult(path, initialData) {
-  const data = initialData?.[path];
+export const homeFeedKey = 'homeFeed';
+
+export const categoryDataKey = (category, sort, week) =>
+  sort === 'popular' && !week ? `category:${category}` : null;
+
+export const trendDataKey = (id, week) =>
+  `trend:${id}${week ? `:${week}` : ''}`;
+
+export function initialApiResult(path, initialData, key) {
+  const data = key == null ? null : initialData?.[key];
   return data
     ? { path, data, error: null }
     : { path: null, data: null, error: null };

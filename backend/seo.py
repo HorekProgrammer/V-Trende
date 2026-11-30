@@ -267,20 +267,19 @@ def spa_html(index_html: str, feed: dict | None = None) -> str:
             "популярные игры, фильмы и топ стримеров. Позиции, изменения и история."
         ),
         canonical=f"{SITE_URL}/",
-        initial_data={"/feed": feed},
+        initial_data={"homeFeed": feed},
     )
 
 
 def category_html(index_html: str, category: str, label: str, ranking: dict) -> str:
     title, description = CATEGORY_META[category]
-    api_path = f"/categories/{category}/trends?sort=popular&limit=100"
     return _page_html(
         index_html,
         body=category_prerender(category, label, ranking),
         title=title,
         description=description,
         canonical=f"{SITE_URL}/category/{category}",
-        initial_data={api_path: ranking},
+        initial_data={f"category:{category}": ranking},
     )
 
 
@@ -308,7 +307,7 @@ def trend_html(index_html: str, item: dict, week=None) -> str:
         description=description,
         canonical=f"{SITE_URL}/trend/{trend_id}",
         initial_data={
-            f"/trends/{trend_id}{f'?week={week.isoformat()}' if week else ''}": item
+            f"trend:{trend_id}{f':{week.isoformat()}' if week else ''}": item
         },
         image=item.get("cover"),
     )

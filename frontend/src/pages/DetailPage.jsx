@@ -9,6 +9,7 @@ import WeekSwitcher from '../components/common/WeekSwitcher';
 import { CATEGORIES } from '../components/category/categories';
 import { useApi } from '../api/useApi';
 import { trendPath } from '../api/paths'; 
+import { trendDataKey } from '../api/initialData';
 import './DetailPage.css';
 
 function BackIcon() {
@@ -33,7 +34,7 @@ export default function DetailPage() {
 
   const fromWeek = new URLSearchParams(location.search).get('fromWeek');
   const backWeekQuery = fromWeek ? `?week=${encodeURIComponent(fromWeek)}` : '';
-  const { data: item, loading, error } = useApi(trendPath(id, week));
+  const { data: item, loading, error } = useApi(trendPath(id, week), trendDataKey(id, week));
   const category = item ? CATEGORIES.find((c) => c.id === item.sphere) : null;
   const availableWeeks = item?.history
     ?.filter((point) => point.rank != null)
