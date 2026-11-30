@@ -111,7 +111,7 @@ class MigrationTests(DatabaseTestCase):
         self.conn.execute((MIGRATIONS_DIR / "001_init.sql").read_text(encoding="utf-8"))
         self.assertEqual(
             migrate(self.conn, baseline="001"),
-            ["002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013", "014", "015", "016", "017", "018", "019", "020", "021", "022", "023"],
+            ["002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013", "014", "015", "016", "017", "018", "019", "020", "021", "022", "023", "026"],
         )
 
     def test_genres_are_seeded_and_category_is_enforced(self):
@@ -307,6 +307,42 @@ class LoaderTests(DatabaseTestCase):
             self.rows("SELECT hours_watched, average_viewers, followers_gained FROM twitch_weekly_stats"),
             [(81_000, 2_000, 500)],
         )
+
+    def test_twitch_audience_weights_apply_from_december_7_in_ranking_and_details(self):
+        from backend.repository import trend
+
+        audience = {
+            "position": 1, "channel": "Audience", "slug": "audience",
+            "total_followers": 100_000, "hours_streamed": 40,
+            "average_viewers": 2_000, "peak_viewers": 5_000,
+            "hours_watched": 80_000, "followers_gained": 500,
+            "followers_per_hour": 12.5,
+        }
+        growth = {
+            **audience, "position": 2, "channel": "Growth", "slug": "growth",
+            "total_followers": 200_000, "hours_streamed": 50,
+            "average_viewers": 1_000, "peak_viewers": 2_000,
+            "hours_watched": 50_000, "followers_gained": 1_000,
+            "followers_per_hour": 20,
+        }
+        previous, effective = date(2026, 11, 30), date(2026, 12, 7)
+        for week in (previous, effective):
+            self.load(build_payload("twitch", [audience, growth], week=week))
+        self.refresh()
+
+        trend_id = self.scalar("SELECT id FROM trends WHERE title = 'Audience'")
+        cases = (
+            (previous, 58.20, [0.30, 0.20, 0.20, 0.10, 0.10, 0.05, 0.05]),
+            (effective, 72.75, [0.40, 0.25, 0.10, 0.10, 0.05, 0.05, 0.05]),
+        )
+        for week, score, weights in cases:
+            with self.subTest(week=week):
+                item = trend(self.conn, trend_id, week)
+                self.assertEqual(item["score"], score)
+                self.assertEqual(
+                    [component["weight"] for component in item["scoreBreakdown"]["components"]],
+                    weights,
+                )
 
     def test_load_outbox_moves_good_files_and_keeps_bad(self):
         from database.load_outbox import load_outbox

@@ -330,17 +330,20 @@ def score_breakdown(conn, record: dict) -> dict:
                    FROM twitch_weekly_stats s
                    WHERE week_start = %s
                )
-               SELECT * FROM weekly WHERE trend_id = %s""",
+               SELECT weekly.*, weights.*
+               FROM weekly
+               CROSS JOIN LATERAL twitch_ranking_weights(weekly.week_start) weights
+               WHERE weekly.trend_id = %s""",
             (week_start, trend_id),
         ))
         metrics = (
-            ("Часы просмотра", "hours_watched_score", "hours_watched_rank", 0.30),
-            ("Средние зрители", "average_viewers_score", "average_viewers_rank", 0.20),
-            ("Новые подписчики", "followers_gained_score", "followers_gained_rank", 0.20),
-            ("Пиковые зрители", "peak_viewers_score", "peak_viewers_rank", 0.10),
-            ("Подписчики за час", "followers_per_hour_score", "followers_per_hour_rank", 0.10),
-            ("Часы в эфире", "hours_streamed_score", "hours_streamed_rank", 0.05),
-            ("Всего подписчиков", "total_followers_score", "total_followers_rank", 0.05),
+            ("Часы просмотра", "hours_watched"),
+            ("Средние зрители", "average_viewers"),
+            ("Новые подписчики", "followers_gained"),
+            ("Пиковые зрители", "peak_viewers"),
+            ("Подписчики за час", "followers_per_hour"),
+            ("Часы в эфире", "hours_streamed"),
+            ("Всего подписчиков", "total_followers"),
         )
         return {
             "kind": "streamers",
@@ -348,11 +351,11 @@ def score_breakdown(conn, record: dict) -> dict:
             "components": [
                 {
                     "label": label,
-                    "position": row[rank_column],
-                    "value": round(float(row[score_column]) * 100, 2),
-                    "weight": weight,
+                    "position": row[f"{metric}_rank"],
+                    "value": round(float(row[f"{metric}_score"]) * 100, 2),
+                    "weight": row[f"{metric}_weight"],
                 }
-                for label, score_column, rank_column, weight in metrics
+                for label, metric in metrics
             ] if row else [],
         }
 
