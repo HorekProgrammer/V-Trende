@@ -8,6 +8,7 @@ import DataState from '../components/common/DataState';
 import FAQ from '../components/common/FAQ';
 import { useApi } from '../api/useApi';
 import { feedPath } from '../api/paths';
+import { homeFeedKey } from '../api/initialData';
 import { setPageMetadata } from '../utils/seo';
 import './HomePage.css';
 
@@ -24,7 +25,7 @@ export default function HomePage()
   const location = useLocation();
   const navigate = useNavigate();
   const [activeId, setActiveId] = useState(SECTIONS[0].id);
-  const { data, loading, error } = useApi(feedPath());
+  const { data, loading, error } = useApi(feedPath(), homeFeedKey);
   const openTrend = (item) =>
   {
     navigate(`/trend/${item.key}`, {

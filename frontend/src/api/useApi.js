@@ -3,10 +3,10 @@ import { apiGet } from './client';
 import { apiFailureResult, initialApiResult } from './initialData';
 
 
-export function useApi(path) 
+export function useApi(path, initialKey = null)
 {
   const [result, setResult] = useState(() => {
-    return initialApiResult(path, window.__VCHARTE_INITIAL_DATA__);
+    return initialApiResult(path, window.__VCHARTE_INITIAL_DATA__, initialKey);
   });
 
   useEffect(() => {

@@ -6,7 +6,7 @@ from datetime import date
 from typing import Annotated
 
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Response, status
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -16,7 +16,11 @@ from database.load_outbox import PayloadError, load_payload, refresh_rankings
 
 from . import auth, repository
 from .request_logging import install_request_logging
-from .seo import category_html, load_frontend_index, sitemap_xml, spa_html, trend_html
+from .seo import SITE_URL, category_html, load_frontend_index, sitemap_xml, spa_html, trend_html
+
+# Old storefront edition IDs merged into their base games by migration 024.
+_MERGED_TREND_IDS = {8009: 11582, 8173: 8103}
+_MAX_TREND_ID = 2**63 - 1
 
 COVER_DIR.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="В Чарте API", version="1.0.0")
@@ -186,6 +190,10 @@ def web_category(category: str, conn: Db):
 
 @app.get("/web/trend/{trend_id}", include_in_schema=False, response_class=HTMLResponse)
 def web_trend(trend_id: int, conn: Db, week: date | None = Query(None)):
+    if not 1 <= trend_id <= _MAX_TREND_ID:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Тренд не найден.")
+    if trend_id in _MERGED_TREND_IDS:
+        return web_legacy_trend(trend_id, conn)
     require_week(conn, week)
     item = repository.trend(conn, trend_id, week)
     if item is None:
@@ -194,6 +202,14 @@ def web_trend(trend_id: int, conn: Db, week: date | None = Query(None)):
         trend_html(load_frontend_index(), item, week),
         headers={"Cache-Control": "no-cache"},
     )
+
+
+@app.get("/web/legacy-trend/{trend_id}", include_in_schema=False)
+def web_legacy_trend(trend_id: int, conn: Db):
+    target = _MERGED_TREND_IDS.get(trend_id, trend_id)
+    if not 1 <= target <= _MAX_TREND_ID or not repository.published_trend_exists(conn, target):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Тренд не найден.")
+    return RedirectResponse(f"{SITE_URL}/trend/{target}", status_code=301)
 
 
 def require_week(conn, week: date | None) -> None:

@@ -1,3 +1,5 @@
+from datetime import date
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -44,6 +46,10 @@ FEED = {
         }
     ],
 }
+
+
+def initial_data(html):
+    return json.loads(html.split("window.__VCHARTE_INITIAL_DATA__=", 1)[1].split("</script>", 1)[0])
 
 
 class SeoDocumentTests(unittest.TestCase):
@@ -102,6 +108,7 @@ class SeoDocumentTests(unittest.TestCase):
         self.assertIn('<a class="seo-ranking-link" href="/trend/7">', rendered)
         self.assertIn("Автор &amp; соавтор", rendered)
         self.assertIn("window.__VCHARTE_INITIAL_DATA__", rendered)
+        self.assertEqual(initial_data(rendered), {"homeFeed": FEED})
         self.assertIn('<meta name="description"', rendered)
         self.assertNotIn("data-state--error", rendered)
         self.assertNotIn("Не удалось загрузить данные", rendered)
@@ -127,6 +134,7 @@ class SeoDocumentTests(unittest.TestCase):
     def test_category_html_contains_ranking_links_and_unique_metadata(self):
         ranking = {"weekStart": "2026-11-16", "items": FEED["global"]}
         rendered = category_html(INDEX_HTML, "games", "Игры", ranking)
+        self.assertEqual(initial_data(rendered), {"category:games": ranking})
         self.assertIn("<h1>Игры</h1>", rendered)
         self.assertIn("Настоящий лидер", rendered)
         self.assertIn('href="/trend/7"', rendered)
@@ -168,6 +176,11 @@ class SeoDocumentTests(unittest.TestCase):
             "history": [{"weekStart": "2026-11-16", "rank": 1}],
         }
         rendered = trend_html(INDEX_HTML, item)
+        self.assertEqual(initial_data(rendered), {"trend:7": item})
+        self.assertEqual(
+            initial_data(trend_html(INDEX_HTML, item, date(2026, 11, 16))),
+            {"trend:7:2026-11-16": item},
+        )
         self.assertIn("<h1>Настоящий лидер</h1>", rendered)
         self.assertIn("Настоящий лидер — Автор &amp; соавтор — популярность", rendered)
         self.assertIn("Текущая позиция</dt><dd>#1", rendered)
@@ -199,6 +212,36 @@ class SeoDocumentTests(unittest.TestCase):
             self.assertEqual(client.get("/web/trend/7").status_code, 200)
         with patch("backend.app.repository.trend", return_value=None):
             self.assertEqual(client.get("/web/trend/999999").status_code, 404)
+
+    @patch("backend.app.repository.published_trend_exists")
+    def test_legacy_redirects_go_directly_to_published_canonical(self, exists):
+        exists.side_effect = lambda conn, trend_id: trend_id in {7, 11582, 8103}
+        client = TestClient(app)
+        for path, target in (
+            ("/web/legacy-trend/7", 7),
+            ("/web/legacy-trend/8009", 11582),
+            ("/web/legacy-trend/8173", 8103),
+            ("/web/trend/8009", 11582),
+            ("/web/trend/8173", 8103),
+        ):
+            with self.subTest(path=path):
+                response = client.get(path, follow_redirects=False)
+                self.assertEqual(response.status_code, 301)
+                self.assertEqual(response.headers["location"], f"{SITE_URL}/trend/{target}")
+        for trend_id in (8163, 999999, 2**63):
+            response = client.get(f"/web/legacy-trend/{trend_id}", follow_redirects=False)
+            self.assertEqual(response.status_code, 404)
+            self.assertNotIn("location", response.headers)
+        exists.return_value = False
+        exists.side_effect = None
+        self.assertEqual(client.get("/web/legacy-trend/8009", follow_redirects=False).status_code, 404)
+        self.assertEqual(client.get("/feed", follow_redirects=False).status_code, 404)
+
+    @patch("backend.app.repository.feed", return_value=FEED)
+    def test_feed_api_remains_json(self, feed):
+        response = TestClient(app).get("/api/v1/feed")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), FEED)
 
 
 if __name__ == "__main__":

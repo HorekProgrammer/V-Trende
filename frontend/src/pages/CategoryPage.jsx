@@ -10,6 +10,7 @@ import { CATEGORY_THEMES, themeWash } from '../components/category/categoryTheme
 import { CATEGORIES } from '../components/category/categories';
 import { useApi } from '../api/useApi';
 import { categoryTrendsPath, weeksPath } from '../api/paths';
+import { categoryDataKey } from '../api/initialData';
 import { useWeek } from '../api/useWeek';
 import { formatWeek } from '../utils/dates';
 import { setPageMetadata } from '../utils/seo';
@@ -45,7 +46,9 @@ function CategoryView({ category }) {
   }, [category.id]);
   const [week, setWeek] = useWeek();
   const { data: weeks } = useApi(weeksPath());
-  const { data, loading, error } = useApi(categoryTrendsPath(category.id, sort, week));
+  const { data, loading, error } = useApi(
+    categoryTrendsPath(category.id, sort, week), categoryDataKey(category.id, sort, week),
+  );
 
   const allItems = useMemo(() => (data ? data.items : []), [data]);
 

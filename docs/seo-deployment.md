@@ -54,8 +54,12 @@ location ~ ^/trend/([0-9]+)$ {
     proxy_set_header X-Forwarded-Proto $scheme;
 }
 
+location ~ ^/trends/([0-9]+)/?$ {
+    proxy_pass http://127.0.0.1:8765/web/legacy-trend/$1;
+}
+
 location ~ ^/trend/([0-9]+)/$ {
-    return 301 /trend/$1;
+    proxy_pass http://127.0.0.1:8765/web/legacy-trend/$1;
 }
 
 # Do not turn unknown paths into successful copies of index.html.
