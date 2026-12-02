@@ -437,6 +437,91 @@ class RankingTests(DatabaseTestCase):
         )
 
 
+    def test_repository_returns_published_weeks_feed_and_pagination(self):
+        from backend import repository
+
+        self.assertEqual(repository.weeks(self.conn), [W2.isoformat(), W1.isoformat()])
+        self.assertTrue(repository.week_exists(self.conn, W1))
+        self.assertFalse(repository.week_exists(self.conn, W3))
+
+        latest = repository.feed(self.conn)
+        self.assertEqual(latest["weekStart"], W2.isoformat())
+        self.assertEqual([item["title"] for item in latest["global"]], ["Трек 1", "Трек 4", "Трек 2"])
+        self.assertEqual([item["title"] for item in latest["new"]], ["Трек 4"])
+        self.assertEqual([item["weeks"] for item in latest["legendary"]], [2, 2, 1])
+        groups = {group["category"]["id"]: group["items"] for group in latest["top3"]}
+        self.assertEqual([item["rank"] for item in groups["music"]], [1, 2, 3])
+        self.assertEqual(groups["games"], [])
+
+        historical = repository.feed(self.conn, W1)
+        self.assertEqual(historical["weekStart"], W1.isoformat())
+        self.assertEqual([item["title"] for item in historical["global"]], ["Трек 2", "Трек 1"])
+        self.assertEqual(repository.main_trends(self.conn, 1, 1, W1), {
+            "items": historical["global"][1:], "limit": 1, "offset": 1,
+        })
+        self.assertIsNone(repository.feed(self.conn, W3)["weekStart"])
+
+    def test_repository_filters_genres_and_sorts_category_results(self):
+        from backend import repository
+
+        self.conn.execute(
+            """UPDATE trends SET genre_id = (SELECT id FROM genres WHERE category = 'music' AND name = %s)
+               WHERE title = %s""",
+            ("Рок", "Трек 2"),
+        )
+        self.assertIn("Рок", next(c["genres"] for c in repository.categories(self.conn) if c["id"] == "music"))
+        filtered = repository.category_trends(self.conn, "music", "popular", ["Рок"], limit=1, week=W1)
+        self.assertEqual(filtered["weekStart"], W1.isoformat())
+        self.assertEqual([(item["title"], item["rank"]) for item in filtered["items"]], [("Трек 2", 1)])
+        self.assertEqual(filtered["items"][0]["genres"], ["Рок"])
+
+        newest = repository.category_trends(self.conn, "music", "new", [])
+        rising = repository.category_trends(self.conn, "music", "rising", [], limit=1, offset=1)
+        self.assertEqual(newest["items"][0]["title"], "Трек 4")
+        self.assertEqual(rising["items"][0]["title"], "Трек 2")
+        self.assertEqual(repository.category_trends(self.conn, "music", "popular", ["Поп"], week=W1), {
+            "weekStart": W1.isoformat(), "items": [], "limit": 100, "offset": 0,
+        })
+
+    def test_repository_trend_details_use_selected_week_and_preserve_history_gaps(self):
+        from backend import repository
+
+        for source in ("zvuk", "vk"):
+            self.load(build_payload(source, tracks((1, 2)), week=W3))
+            self.load(build_payload(source, tracks((1, 1)), week=W4))
+        key = self.scalar("SELECT match_key FROM trends WHERE title = 'Трек 1'")
+        self.load({"type": "search_stats", "week_start": W1.isoformat(), "entries": [
+            {"category": "music", "match_key": key, "query": "q", "search_count": 250},
+        ]})
+        self.refresh()
+
+        trend_id = self.scalar("SELECT id FROM trends WHERE title = 'Трек 1'")
+        unpublished_id = self.scalar("SELECT id FROM trends WHERE title = 'Трек 3'")
+        self.assertTrue(repository.published_trend_exists(self.conn, trend_id))
+        self.assertFalse(repository.published_trend_exists(self.conn, unpublished_id))
+        self.assertIn(trend_id, repository.sitemap_trend_ids(self.conn))
+        self.assertNotIn(unpublished_id, repository.sitemap_trend_ids(self.conn))
+
+        latest = repository.trend(self.conn, trend_id)
+        historical = repository.trend(self.conn, trend_id, W1)
+        self.assertEqual((latest["weekStart"], latest["rank"], latest["isBack"]), (W4.isoformat(), 1, True))
+        self.assertEqual((historical["weekStart"], historical["rank"]), (W1.isoformat(), 2))
+        self.assertEqual(historical["searchCount"], 250)
+        breakdown = historical["scoreBreakdown"]
+        self.assertEqual((breakdown["auxiliary"]["label"], breakdown["auxiliary"]["position"]), ("Wordstat", 1))
+        self.assertEqual(
+            {item["label"]: item["position"] for item in breakdown["components"]},
+            {"VK Музыка": 3, "Звук": 1},
+        )
+        self.assertEqual(latest["history"], historical["history"])
+        points = {point["weekStart"]: point for point in latest["history"]}
+        self.assertIsNone(points[W3.isoformat()]["rank"])
+        self.assertIsNone(points[W3.isoformat()]["score"])
+        self.assertIsNone(repository.trend(self.conn, trend_id, W3))
+        self.assertIsNone(repository.trend(self.conn, unpublished_id))
+        self.assertIsNone(repository.trend_history(self.conn, -1))
+
+
 class GameRankingTests(DatabaseTestCase):
     def test_games_use_best_chart_and_whatstat_instead_of_wordstat(self):
         self.load(build_payload("steam", steam((1, 1)), week=W1))
@@ -491,6 +576,25 @@ class GameRankingTests(DatabaseTestCase):
         self.assertEqual(rows[1][0:4], ("Игра 2", 2, 65, 100))
         self.assertEqual(rows[2][0], "Игра 1")
         self.assertEqual(rows[2][5], 0)
+
+        from backend import repository
+
+        games = repository.category_trends(self.conn, "games", "popular", [], week=W4)["items"]
+        detail_by_title = {
+            game["title"]: repository.trend(self.conn, int(game["key"]), W4)["scoreBreakdown"]
+            for game in games
+        }
+        whatstat_only = detail_by_title["Grand Theft Auto VI"]
+        self.assertEqual(whatstat_only["components"], [])
+        self.assertEqual(whatstat_only["auxiliary"], {"label": "Whatstat", "position": 1, "value": 100.0})
+        self.assertEqual(whatstat_only["weights"], {"source": 0.0, "auxiliary": 1.0})
+        self.assertEqual(detail_by_title["Игра 1"]["weights"], {"source": 0.0, "auxiliary": 0.35})
+        with_chart = detail_by_title["Игра 2"]
+        self.assertEqual(with_chart["weights"], {"source": 0.65, "auxiliary": 0.35})
+        self.assertEqual(
+            [(source["position"], source["value"]) for source in with_chart["components"]],
+            [(1, 100.0)],
+        )
 
 
 class SeedTests(DatabaseTestCase):

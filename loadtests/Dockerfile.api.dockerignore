@@ -1,0 +1,12 @@
+**
+!requirements.txt
+!backend/
+!backend/**
+!database/
+!database/**
+!parser/
+!parser/**
+!frontend/
+!frontend/dist/
+!frontend/dist/**
+**/__pycache__
