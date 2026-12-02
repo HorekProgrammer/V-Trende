@@ -1,0 +1,44 @@
+name: vcharte-jmeter
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: vcharte_loadtest
+      POSTGRES_USER: loadtest
+      POSTGRES_PASSWORD: loadtest-only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loadtest -d vcharte_loadtest"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - loadtest_db:/var/lib/postgresql/data
+
+  api:
+    build:
+      context: ..
+      dockerfile: loadtests/Dockerfile.api
+    environment:
+      DATABASE_URL: postgresql://loadtest:loadtest-only@db:5432/vcharte_loadtest
+      CORS_ORIGINS: http://127.0.0.1:18080
+      SESSION_COOKIE_SECURE: "false"
+      INTERNAL_API_TOKEN: loadtest-disabled
+    command: >-
+      sh -c "python -m database.migrate &&
+      uvicorn backend.app:app --host 0.0.0.0 --port 8000 --no-access-log"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ..
+      dockerfile: loadtests/Dockerfile.web
+    ports:
+      - "127.0.0.1:18080:80"
+    depends_on:
+      - api
+
+volumes:
+  loadtest_db:

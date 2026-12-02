@@ -1,0 +1,6 @@
+**
+!frontend/
+!frontend/dist/
+!frontend/dist/**
+!loadtests/
+!loadtests/nginx.conf
