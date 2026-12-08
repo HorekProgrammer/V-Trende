@@ -1,0 +1,16 @@
+.git
+.github
+.idea
+.venv
+**/__pycache__
+**/*.py[cod]
+**/node_modules
+frontend/dist
+reports
+data
+playwright-report
+test-results
+htmlcov_*
+coverage
+.coverage
+*.log

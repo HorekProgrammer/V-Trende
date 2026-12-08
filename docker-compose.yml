@@ -1,0 +1,139 @@
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-vcharte}
+      POSTGRES_USER: ${POSTGRES_USER:-vcharte}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vcharte-local}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  test-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: vcharte_test
+      POSTGRES_USER: test
+      POSTGRES_PASSWORD: test-only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U test -d vcharte_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  migrate:
+    image: vcharte-api:local
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.api
+    environment: &api-environment
+      DATABASE_URL: postgresql://${POSTGRES_USER:-vcharte}:${POSTGRES_PASSWORD:-vcharte-local}@db:5432/${POSTGRES_DB:-vcharte}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-local-development-token}
+    command: ["python", "-m", "database.migrate"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    image: vcharte-api:local
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.api
+    restart: unless-stopped
+    environment: *api-environment
+    command: ["uvicorn", "backend.app:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    image: vcharte-web:local
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.web
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1/"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      api:
+        condition: service_healthy
+
+  backend-unit:
+    image: vcharte-backend-tests:local
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.test-backend
+    command:
+      - pytest
+      - tests/unit
+      - --junitxml=/reports/backend-unit.xml
+    volumes:
+      - ./reports:/reports
+
+  backend-integration:
+    image: vcharte-backend-tests:local
+    environment:
+      DATABASE_URL: postgresql://test:test-only@test-db:5432/vcharte_test
+      TEST_DATABASE_URL: postgresql://test:test-only@test-db:5432/vcharte_test
+      INTERNAL_API_TOKEN: integration-test-token
+      SESSION_COOKIE_SECURE: "false"
+    command:
+      - pytest
+      - tests/integr
+      - --junitxml=/reports/backend-integration.xml
+    volumes:
+      - ./reports:/reports
+    depends_on:
+      test-db:
+        condition: service_healthy
+
+  frontend-unit:
+    image: vcharte-frontend-tests:local
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.test-frontend
+    command:
+      - npx
+      - vitest
+      - run
+      - tests/unit
+      - --reporter=default
+      - --reporter=junit
+      - --outputFile=/reports/frontend-unit.xml
+    volumes:
+      - ./reports:/reports
+
+  frontend-integration:
+    image: vcharte-frontend-tests:local
+    command:
+      - npx
+      - vitest
+      - run
+      - tests/integr
+      - --reporter=default
+      - --reporter=junit
+      - --outputFile=/reports/frontend-integration.xml
+    volumes:
+      - ./reports:/reports
+
+volumes:
+  postgres_data:
