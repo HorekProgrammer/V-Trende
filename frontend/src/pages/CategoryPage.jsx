@@ -10,7 +10,7 @@ import { CATEGORY_THEMES, themeWash } from '../components/category/categoryTheme
 import { CATEGORIES } from '../components/category/categories';
 import { useApi } from '../api/useApi';
 import { categoryTrendsPath, weeksPath } from '../api/paths';
-import { categoryDataKey } from '../api/initialData';
+import { categoryDataKey, publishedWeeksKey } from '../api/initialData';
 import { useWeek } from '../api/useWeek';
 import { formatWeek } from '../utils/dates';
 import { setPageMetadata } from '../utils/seo';
@@ -22,6 +22,13 @@ function CategoryView({ category }) {
 
   const [sort, setSort] = useState('popular');
   const [selectedGenres, setSelectedGenres] = useState([]);
+  const [week] = useWeek();
+  const { data: weeks } = useApi(weeksPath(), publishedWeeksKey, { revalidateInitial: false });
+  const categoryPath = `/category/${category.id}`;
+  const archivePath = (value) => value && value !== weeks?.[0]
+    ? `${categoryPath}?week=${value}`
+    : categoryPath;
+  const canonicalPath = archivePath(weeks?.includes(week) ? week : null);
 
   useEffect(() => {
     const metadata = {
@@ -42,12 +49,11 @@ function CategoryView({ category }) {
         description: 'Топ русскоязычных стримеров за неделю по статистике TwitchTracker и поисковому интересу. Позиции, изменения и история рейтинга.',
       },
     };
-    setPageMetadata({ ...metadata[category.id], path: `/category/${category.id}` });
-  }, [category.id]);
-  const [week, setWeek] = useWeek();
-  const { data: weeks } = useApi(weeksPath());
+    setPageMetadata({ ...metadata[category.id], path: canonicalPath });
+  }, [category.id, canonicalPath]);
   const { data, loading, error } = useApi(
     categoryTrendsPath(category.id, sort, week), categoryDataKey(category.id, sort, week),
+    { revalidateInitial: !week },
   );
 
   const allItems = useMemo(() => (data ? data.items : []), [data]);
@@ -71,7 +77,7 @@ function CategoryView({ category }) {
     );
 
   const period = data?.weekStart ? `Неделя: ${formatWeek(data.weekStart)}` : '';
-  const weekControl = weeks ? <WeekSwitcher weeks={weeks} value={week} onChange={setWeek} /> : null;
+  const weekControl = weeks ? <WeekSwitcher weeks={weeks} value={week} weekHref={archivePath} /> : null;
 
   return (
     <div className="category-page" style={{ background: themeWash(theme) }}>

@@ -10,6 +10,13 @@ locations to the HTTPS `server` block for `vcharte.com` and replace the old
 The explicit `robots.txt` location prevents a missing file from falling through
 to `index.html`:
 
+Keep the query string when proxying category and trend pages. Rebuild the React
+bundle together with the FastAPI image, because the archive data keys are
+shared by the two. A category without a date is the latest chart. Historical
+weeks have their own canonical URLs and can be reached through the previous
+and next week links. Check the home page and walk those links without
+JavaScript before switching traffic to a new release.
+
 ```nginx
 location = /robots.txt {
     try_files /robots.txt =404;
@@ -39,17 +46,17 @@ location = /icon.png {
 }
 
 location ~ ^/category/([^/]+)$ {
-    proxy_pass http://127.0.0.1:8765/web/category/$1;
+    proxy_pass http://127.0.0.1:8765/web/category/$1$is_args$args;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
 }
 
 location ~ ^/category/([^/]+)/$ {
-    return 301 /category/$1;
+    return 301 /category/$1$is_args$args;
 }
 
 location ~ ^/trend/([0-9]+)$ {
-    proxy_pass http://127.0.0.1:8765/web/trend/$1;
+    proxy_pass http://127.0.0.1:8765/web/trend/$1$is_args$args;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
 }

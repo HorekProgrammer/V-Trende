@@ -1,5 +1,6 @@
 
 import { formatWeek } from '../../utils/dates';
+import { Link } from 'react-router-dom';
 import './WeekSwitcher.css';
 
 function Chevron({ dir }) 
@@ -17,7 +18,21 @@ function Chevron({ dir })
   );
 }
 
-export default function WeekSwitcher({ weeks, value, onChange }) 
+function WeekArrow({ direction, week, onSelect, weekHref }) {
+  const label = direction === 'left' ? 'Предыдущая неделя' : 'Следующая неделя';
+  const icon = <Chevron dir={direction} />;
+  if (week && weekHref) {
+    return <Link className="week-arrow" to={weekHref(week)} aria-label={label}>{icon}</Link>;
+  }
+  return (
+    <button type="button" className="week-arrow" disabled={!week} aria-label={label}
+      onClick={() => onSelect(week)}>
+      {icon}
+    </button>
+  );
+}
+
+export default function WeekSwitcher({ weeks, value, onChange, weekHref })
 {
   if (!weeks || weeks.length === 0) return null;
 
@@ -30,29 +45,13 @@ export default function WeekSwitcher({ weeks, value, onChange })
 
   return (
     <div className="week-switcher">
-      <button
-        type="button"
-        className="week-arrow"
-        onClick={() => select(older)}
-        disabled={!older}
-        aria-label="Предыдущая неделя"
-      >
-        <Chevron dir="left" />
-      </button>
+      <WeekArrow direction="left" week={older} onSelect={select} weekHref={weekHref} />
 
       <span className="week-label">
         Неделя: {formatWeek(current)}
       </span>
 
-      <button
-        type="button"
-        className="week-arrow"
-        onClick={() => select(newer)}
-        disabled={!newer}
-        aria-label="Следующая неделя"
-      >
-        <Chevron dir="right" />
-      </button>
+      <WeekArrow direction="right" week={newer} onSelect={select} weekHref={weekHref} />
     </div>
   );
 }

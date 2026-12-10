@@ -1,37 +1,38 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { apiGet } from './client';
 import { apiFailureResult, initialApiResult } from './initialData';
 
 
-export function useApi(path, initialKey = null)
+export function useApi(path, initialKey = null, { revalidateInitial = true } = {})
 {
-  const [result, setResult] = useState(() => {
-    return initialApiResult(path, window.__VCHARTE_INITIAL_DATA__, initialKey);
-  });
+  const initial = useMemo(
+    () => initialApiResult(path, window.__VCHARTE_INITIAL_DATA__, initialKey),
+    [path, initialKey],
+  );
+  const hasInitial = initial.path === path && initial.data !== null;
+  const [result, setResult] = useState(initial);
 
   useEffect(() => {
-    if (!path) return undefined;
+    if (!path || (hasInitial && !revalidateInitial)) return undefined;
 
     const controller = new AbortController();
     apiGet(path, controller.signal)
-      .then((data) => setResult({ path, data, error: null }))
+      .then((data) => {
+        if (!controller.signal.aborted) setResult({ path, data, error: null });
+      })
       .catch((error) => {
-        if (error.name === 'AbortError') return;
-        setResult((current) => {
-          // The home snapshot was generated from the same live feed as this
-          // request. Keep it visible if the repeated API request temporarily
-          // fails for a crawler or a regular user.
-          return apiFailureResult(current, path, error);
-        });
+        if (controller.signal.aborted || error.name === 'AbortError') return;
+        setResult((current) => apiFailureResult(current.path === path ? current : initial, path, error));
       });
 
     return () => controller.abort();
-  }, [path]);
+  }, [path, initial, hasInitial, revalidateInitial]);
 
-  const ready = result.path === path;
+  const visible = result.path !== path && hasInitial ? initial : result;
+  const ready = visible.path === path;
   return {
-    data: result.data,
-    error: ready ? result.error : null,
+    data: visible.data,
+    error: ready ? visible.error : null,
     loading: Boolean(path) && !ready,
   };
 }
