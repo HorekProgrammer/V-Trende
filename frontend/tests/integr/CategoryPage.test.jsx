@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import CategoryPage from '../../src/pages/CategoryPage';
 
-global.fetch = vi.fn();
+globalThis.fetch = vi.fn();
 
 describe('Интеграционный тест: Страница категории и фильтрация', () => {
   beforeEach(() => {
@@ -16,7 +16,7 @@ describe('Интеграционный тест: Страница категор
   });
 
   const setupFetchMock = (items = []) => {
-    global.fetch.mockImplementation((url) => {
+    globalThis.fetch.mockImplementation((url) => {
       if (url.includes('/weeks')) {
         return Promise.resolve({ ok: true, json: () => Promise.resolve([]) });
       }
@@ -45,7 +45,7 @@ describe('Интеграционный тест: Страница категор
     await userEvent.click(screen.getByText('По новизне'));
 
     await waitFor(() => {
-      expect(global.fetch).toHaveBeenCalledWith(
+      expect(globalThis.fetch).toHaveBeenCalledWith(
         expect.stringContaining('sort=new'),
         expect.anything()
       );
@@ -97,7 +97,7 @@ describe('Интеграционный тест: Страница категор
         items: [{ key: '17', title: 'Игра из архива' }],
       },
     };
-    global.fetch.mockResolvedValue({
+    globalThis.fetch.mockResolvedValue({
       ok: true,
       json: async () => ({ weekStart: '2026-11-09', items: [{ key: '18', title: 'Другая неделя' }] }),
     });
@@ -111,7 +111,7 @@ describe('Интеграционный тест: Страница категор
     );
 
     expect(screen.getByText('Игра из архива')).toBeInTheDocument();
-    expect(global.fetch).not.toHaveBeenCalled();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
     expect(document.querySelector('link[rel="canonical"]').href)
       .toBe('https://vcharte.com/category/games?week=2026-11-16');
     expect(screen.getByRole('link', { name: 'Следующая неделя' }))
