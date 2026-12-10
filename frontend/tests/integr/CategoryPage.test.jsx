@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
@@ -9,6 +9,10 @@ global.fetch = vi.fn();
 describe('Интеграционный тест: Страница категории и фильтрация', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    delete window.__VCHARTE_INITIAL_DATA__;
   });
 
   const setupFetchMock = (items = []) => {
@@ -83,5 +87,41 @@ describe('Интеграционный тест: Страница категор
     );
 
     expect(await screen.findByText('В этой категории пока нет данных')).toBeInTheDocument();
+  });
+
+  it('открывает архив из SSR и листает только опубликованные недели', async () => {
+    window.__VCHARTE_INITIAL_DATA__ = {
+      publishedWeeks: ['2026-11-30', '2026-11-16', '2026-11-09'],
+      'category:games:2026-11-16': {
+        weekStart: '2026-11-16',
+        items: [{ key: '17', title: 'Игра из архива' }],
+      },
+    };
+    global.fetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ weekStart: '2026-11-09', items: [{ key: '18', title: 'Другая неделя' }] }),
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/category/games?week=2026-11-16']}>
+        <Routes>
+          <Route path="/category/:name" element={<CategoryPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('Игра из архива')).toBeInTheDocument();
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(document.querySelector('link[rel="canonical"]').href)
+      .toBe('https://vcharte.com/category/games?week=2026-11-16');
+    expect(screen.getByRole('link', { name: 'Следующая неделя' }))
+      .toHaveAttribute('href', '/category/games');
+    const older = screen.getByRole('link', { name: 'Предыдущая неделя' });
+    expect(older).toHaveAttribute('href', '/category/games?week=2026-11-09');
+    await userEvent.click(older);
+    expect(await screen.findByText('Другая неделя')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Предыдущая неделя' })).toBeDisabled();
+    expect(document.querySelector('link[rel="canonical"]').href)
+      .toBe('https://vcharte.com/category/games?week=2026-11-09');
   });
 });

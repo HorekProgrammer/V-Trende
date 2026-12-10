@@ -171,15 +171,24 @@ def home_prerender(feed: dict) -> str:
     )
 
 
-def category_prerender(category: str, label: str, ranking: dict) -> str:
+def category_prerender(
+    category: str, label: str, ranking: dict, week_links: list[tuple[str, str]],
+) -> str:
     week = html.escape(str(ranking.get("weekStart") or ""))
     items = ranking.get("items", [])
+    navigation = "".join(
+        f'<a href="{html.escape(path, quote=True)}">{text}</a> '
+        for path, text in week_links
+    )
+    if navigation:
+        navigation = f'<nav aria-label="Недели рейтинга">{navigation}</nav>'
     return (
         '<div class="seo-prerender">'
         '<header><a href="/">В ЧАРТЕ</a></header>'
         f'<main><h1>{html.escape(label)}</h1>'
         f'<p>{html.escape(CATEGORY_CONTEXT[category])}</p>'
         f'<p>Рейтинг за неделю <time datetime="{week}">{week}</time>.</p>'
+        f'{navigation}'
         f'{_ranking(items, f"Рейтинг: {label}")}'
         '<p><a href="/">Все категории рейтинга</a></p>'
         "</main></div>"
@@ -271,15 +280,36 @@ def spa_html(index_html: str, feed: dict | None = None) -> str:
     )
 
 
-def category_html(index_html: str, category: str, label: str, ranking: dict) -> str:
+def category_html(
+    index_html: str,
+    category: str,
+    label: str,
+    ranking: dict,
+    *,
+    weeks: list[str],
+    week: str | None = None,
+) -> str:
     title, description = CATEGORY_META[category]
+    latest = weeks[0] if weeks else None
+    archive_week = week if week != latest else None
+    category_path = f"/category/{category}"
+    canonical_path = f"{category_path}?week={archive_week}" if archive_week else category_path
+    week_links = []
+    if weeks:
+        index = weeks.index(archive_week) if archive_week else 0
+        if index + 1 < len(weeks):
+            week_links.append((f"{category_path}?week={weeks[index + 1]}", "Предыдущая неделя"))
+        if index:
+            newer = category_path if index == 1 else f"{category_path}?week={weeks[index - 1]}"
+            week_links.append((newer, "Следующая неделя"))
+    data_key = f"category:{category}" + (f":{week}" if week else "")
     return _page_html(
         index_html,
-        body=category_prerender(category, label, ranking),
+        body=category_prerender(category, label, ranking, week_links),
         title=title,
         description=description,
-        canonical=f"{SITE_URL}/category/{category}",
-        initial_data={f"category:{category}": ranking},
+        canonical=f"{SITE_URL}{canonical_path}",
+        initial_data={data_key: ranking, "publishedWeeks": weeks},
     )
 
 

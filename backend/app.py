@@ -171,11 +171,15 @@ def web_home(conn: Db):
 
 
 @app.get("/web/category/{category}", include_in_schema=False, response_class=HTMLResponse)
-def web_category(category: str, conn: Db):
+def web_category(category: str, conn: Db, week: list[str] = Query(default=[])):
     if category not in repository.CATEGORY_LABELS:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Категория не найдена.")
+    weeks = repository.weeks(conn)
+    if week and (len(week) != 1 or week[0] not in weeks):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Неделя не найдена.")
+    selected_week = date.fromisoformat(week[0]) if week else None
     ranking = repository.category_trends(
-        conn, category, "popular", [], limit=100, offset=0
+        conn, category, "popular", [], limit=100, offset=0, week=selected_week
     )
     return HTMLResponse(
         category_html(
@@ -183,6 +187,8 @@ def web_category(category: str, conn: Db):
             category,
             repository.CATEGORY_LABELS[category],
             ranking,
+            weeks=weeks,
+            week=week[0] if week else None,
         ),
         headers={"Cache-Control": "no-cache"},
     )

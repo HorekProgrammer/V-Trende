@@ -22,6 +22,7 @@ from backend.seo import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 INDEX_HTML = '<!doctype html><html><head><title>В Чарте</title></head><body><div id="root"></div><script src="/assets/app.js"></script></body></html>'
+PUBLISHED_WEEKS = ["2026-11-30", "2026-11-16", "2026-11-09"]
 FEED = {
     "weekStart": "2026-11-16",
     "global": [
@@ -133,8 +134,10 @@ class SeoDocumentTests(unittest.TestCase):
 
     def test_category_html_contains_ranking_links_and_unique_metadata(self):
         ranking = {"weekStart": "2026-11-16", "items": FEED["global"]}
-        rendered = category_html(INDEX_HTML, "games", "Игры", ranking)
-        self.assertEqual(initial_data(rendered), {"category:games": ranking})
+        rendered = category_html(INDEX_HTML, "games", "Игры", ranking, weeks=PUBLISHED_WEEKS)
+        self.assertEqual(initial_data(rendered), {
+            "category:games": ranking, "publishedWeeks": PUBLISHED_WEEKS,
+        })
         self.assertIn("<h1>Игры</h1>", rendered)
         self.assertIn("Настоящий лидер", rendered)
         self.assertIn('href="/trend/7"', rendered)
@@ -150,7 +153,7 @@ class SeoDocumentTests(unittest.TestCase):
     def test_public_pages_have_unique_titles_and_descriptions(self):
         home = spa_html(INDEX_HTML, FEED)
         pages = [home] + [
-            category_html(INDEX_HTML, key, label, {"weekStart": "2026-11-16", "items": []})
+            category_html(INDEX_HTML, key, label, {"weekStart": "2026-11-16", "items": []}, weeks=[])
             for key, label in {
                 "music": "Музыка", "movies": "Фильмы",
                 "games": "Игры", "streamers": "Стримеры",
@@ -194,8 +197,9 @@ class SeoDocumentTests(unittest.TestCase):
         self.assertIn('content="https://vcharte.com/media/covers/example.jpg"', rendered)
 
     @patch("backend.app.load_frontend_index", return_value=INDEX_HTML)
+    @patch("backend.app.repository.weeks", return_value=PUBLISHED_WEEKS)
     @patch("backend.app.repository.category_trends", return_value={"weekStart": "2026-11-16", "items": []})
-    def test_web_routes_reject_unknown_category_and_trend(self, category_trends, load_index):
+    def test_web_routes_reject_unknown_category_and_trend(self, category_trends, weeks, load_index):
         client = TestClient(app)
         self.assertEqual(client.get("/web/category/music").status_code, 200)
         self.assertEqual(client.get("/web/category/unknown").status_code, 404)
@@ -212,6 +216,36 @@ class SeoDocumentTests(unittest.TestCase):
             self.assertEqual(client.get("/web/trend/7").status_code, 200)
         with patch("backend.app.repository.trend", return_value=None):
             self.assertEqual(client.get("/web/trend/999999").status_code, 404)
+
+    @patch("backend.app.load_frontend_index", return_value=INDEX_HTML)
+    @patch("backend.app.repository.weeks", return_value=PUBLISHED_WEEKS)
+    @patch("backend.app.repository.category_trends")
+    def test_published_archive_graph_and_canonical(self, category_trends, weeks, load_index):
+        historic = {"weekStart": "2026-11-16", "items": FEED["global"]}
+        category_trends.return_value = historic
+        client = TestClient(app)
+        for category in CATEGORY_META:
+            path = f"/category/{category}"
+            route = "/web" + path
+            with self.subTest(category=category):
+                current = client.get(route)
+                self.assertIn(f'href="{path}?week=2026-11-16"', current.text)
+                middle = client.get(f"{route}?week=2026-11-16")
+                self.assertEqual(middle.status_code, 200)
+                self.assertEqual(category_trends.call_args.kwargs["week"], date(2026, 11, 16))
+                self.assertEqual(initial_data(middle.text)[f"category:{category}:2026-11-16"], historic)
+                self.assertIn(f'rel="canonical" href="{SITE_URL}{path}?week=2026-11-16"', middle.text)
+                self.assertIn(f'href="{path}?week=2026-11-09"', middle.text)
+                self.assertIn(f'href="{path}">Следующая неделя', middle.text)
+                self.assertNotIn("?week=2026-11-30", middle.text)
+                self.assertNotIn("2026-11-23", middle.text)
+                oldest = client.get(f"{route}?week=2026-11-09")
+                self.assertNotIn("Предыдущая неделя", oldest.text)
+                self.assertIn(f'href="{path}?week=2026-11-16"', oldest.text)
+                latest_alias = client.get(f"{route}?week=2026-11-30")
+                self.assertIn(f'rel="canonical" href="{SITE_URL}{path}"', latest_alias.text)
+                for query in ("week=2026-11-23", "week=invalid", "week=", "week=2026-11-16&week=2026-11-09"):
+                    self.assertEqual(client.get(f"{route}?{query}").status_code, 404)
 
     @patch("backend.app.repository.published_trend_exists")
     def test_legacy_redirects_go_directly_to_published_canonical(self, exists):
