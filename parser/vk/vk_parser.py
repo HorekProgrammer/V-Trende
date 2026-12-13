@@ -87,7 +87,8 @@ def parse_chart_responses(first_response: bytes, remaining_response: bytes) -> l
     except (IndexError, TypeError, ValueError):
         raise RuntimeError("VK Музыка: некорректная строка чарта; возможно, формат сайта изменился.") from None
 
-    if (len(result) != CHART_SIZE or first.get("hasMore") is not True
+    # VK may publish 99 tracks and mark the last page as complete.
+    if (not CHART_SIZE - 1 <= len(result) <= CHART_SIZE or first.get("hasMore") is not True
             or remaining.get("hasMore") is not False):
         raise RuntimeError("VK Музыка: чарт загружен не полностью.")
     return result
