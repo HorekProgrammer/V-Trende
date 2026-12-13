@@ -45,13 +45,19 @@ class VkTests(unittest.TestCase):
     def test_rejects_invalid_or_incomplete_response(self):
         cases = [
             (b"not json", REMAINING),
-            (response(1, 17, True, "next"), REMAINING),
-            (FIRST, response(19, 81, False)),
+            (FIRST, response(19, 80, False)),
+            (FIRST, response(19, 81, True)),
             (FIRST, response(19, 82, True)),
+            (FIRST, response(19, 83, False)),
         ]
         for first, remaining in cases:
             with self.subTest(), self.assertRaises(RuntimeError):
                 parse_chart_responses(first, remaining)
+
+    def test_accepts_99_tracks_when_vk_marks_the_chart_complete(self):
+        result = parse_chart_responses(FIRST, response(19, 81, False))
+        self.assertEqual(len(result), 99)
+        self.assertEqual(result[-1]["position"], 99)
 
     def test_rejects_invalid_track(self):
         body = json.loads(FIRST.decode("cp1251"))
