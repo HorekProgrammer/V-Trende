@@ -1,5 +1,6 @@
 """Russian-language Twitch game categories from Whatstat."""
 
+import gzip
 from html.parser import HTMLParser
 import re
 from urllib.error import HTTPError, URLError
@@ -94,7 +95,10 @@ def _fetch_page(page: int, timeout: float) -> str:
     })
     try:
         with urlopen(request, timeout=timeout) as response:
-            return response.read().decode("utf-8")
+            body = response.read()
+            if body.startswith(b"\x1f\x8b"):
+                body = gzip.decompress(body)
+            return body.decode("utf-8")
     except (HTTPError, URLError, TimeoutError, OSError) as error:
         raise RuntimeError(f"Whatstat: страница {page} недоступна") from error
 
