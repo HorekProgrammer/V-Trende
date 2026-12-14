@@ -1,7 +1,14 @@
+import gzip
+from io import BytesIO
 import unittest
+from unittest.mock import patch
 
 from parser.whatstat_batch import match_categories
-from parser.whatstat_categories.whatstat_categories_parser import parse_categories, parse_viewers
+from parser.whatstat_categories.whatstat_categories_parser import (
+    get_whatstat_categories,
+    parse_categories,
+    parse_viewers,
+)
 
 
 HTML = """
@@ -28,6 +35,11 @@ class WhatstatParserTests(unittest.TestCase):
     def test_empty_table_is_rejected(self):
         with self.assertRaises(RuntimeError):
             parse_categories("<html></html>")
+
+    def test_reads_gzip_response(self):
+        response = BytesIO(gzip.compress(HTML.encode("utf-8")))
+        with patch("parser.whatstat_categories.whatstat_categories_parser.urlopen", return_value=response):
+            self.assertEqual(get_whatstat_categories(pages=1), parse_categories(HTML))
 
 
 class WhatstatMatchingTests(unittest.TestCase):
