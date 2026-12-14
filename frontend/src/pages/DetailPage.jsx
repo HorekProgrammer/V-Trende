@@ -10,6 +10,8 @@ import { CATEGORIES } from '../components/category/categories';
 import { useApi } from '../api/useApi';
 import { trendPath } from '../api/paths'; 
 import { trendDataKey } from '../api/initialData';
+import { formatWeek } from '../utils/dates';
+import { setPageMetadata } from '../utils/seo';
 import './DetailPage.css';
 
 function BackIcon() {
@@ -40,18 +42,35 @@ export default function DetailPage() {
     ?.filter((point) => point.rank != null)
     .map((point) => point.weekStart)
     .reverse() || [];
+  const latest = item?.history?.at(-1);
+  const archived = latest && item.weekStart && item.weekStart !== latest.weekStart;
+  const outside = archived && latest.rank == null;
+  const last = outside && availableWeeks[0] === item.weekStart;
+  const rankLabel = archived
+    ? `${last ? 'Последняя позиция' : 'Позиция'} за ${formatWeek(item.weekStart, true)}`
+    : null;
 
   useEffect(() => {
     window.scrollTo(0, 0);
   }, [id]);
 
   useEffect(() => {
-    if (item) {
-      document.title = item.subtitle
+    if (item && category) {
+      const title = item.subtitle
         ? `${item.title} — ${item.subtitle} — популярность и история | В ЧАРТЕ`
         : `${item.title} — популярность, место в рейтинге и история | В ЧАРТЕ`;
+      let position = item.rank == null ? 'вне чарта' : `место #${item.rank}`;
+      if (rankLabel && item.rank != null) {
+        position = `${outside ? 'сейчас вне чарта, ' : ''}${rankLabel.toLowerCase()} — #${item.rank}`;
+      }
+      const peak = item.peak == null ? '—' : `#${item.peak}`;
+      setPageMetadata({
+        title,
+        path: `/trend/${item.key}`,
+        description: `${item.title}: ${position} в рейтинге «${category.label}», лучшее место ${peak}, недель в рейтинге: ${item.weeks ?? '—'}.`,
+      });
     }
-  }, [item]);
+  }, [item, category, outside, rankLabel]);
 
   const notFound = error && (error.status === 404 || error.status === 422);
   if (notFound) {
@@ -87,7 +106,7 @@ export default function DetailPage() {
               <WeekSwitcher weeks={availableWeeks} value={week} onChange={setWeek} />
             </div>
             <DetailHero item={item} category={category} />
-            <StatGrid item={item} />
+            <StatGrid item={item} rankLabel={rankLabel} outside={outside} />
             {!item.isNew && (
               <PopularityCard key={item.key} history={item.history} topSize={category.topSize} />
             )}

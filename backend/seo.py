@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
+from datetime import date, timedelta
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -195,6 +196,29 @@ def category_prerender(
     )
 
 
+def _week_label(iso: str) -> str:
+    months = ("января", "февраля", "марта", "апреля", "мая", "июня",
+              "июля", "августа", "сентября", "октября", "ноября", "декабря")
+    start = date.fromisoformat(iso)
+    end = start + timedelta(days=6)
+    if start.month == end.month:
+        return f"{start.day}–{end.day} {months[end.month - 1]} {end.year}"
+    year = f" {start.year}" if start.year != end.year else ""
+    return f"{start.day} {months[start.month - 1]}{year} – {end.day} {months[end.month - 1]} {end.year}"
+
+
+def _rank_context(item: dict) -> tuple[str | None, bool]:
+    # History includes published weeks without a rank, unlike the week switcher.
+    history = item.get("history") or []
+    selected = item.get("weekStart")
+    if not history or not selected or selected == history[-1]["weekStart"]:
+        return None, False
+    outside = history[-1].get("rank") is None
+    last = next((p["weekStart"] for p in reversed(history) if p.get("rank") is not None), None)
+    label = "Последняя позиция" if outside and selected == last else "Позиция"
+    return f"{label} за {_week_label(selected)}", outside
+
+
 def trend_prerender(item: dict) -> str:
     title = html.escape(str(item.get("title", "")))
     subtitle = html.escape(str(item.get("subtitle", "")))
@@ -203,6 +227,8 @@ def trend_prerender(item: dict) -> str:
     raw_rank = item.get("rank")
     raw_peak = item.get("peak")
     rank = "Вне чарта" if raw_rank is None else f"#{html.escape(str(raw_rank))}"
+    label, outside = _rank_context(item)
+    status = "<p>Сейчас вне чарта</p>" if outside else ""
     peak = "—" if raw_peak is None else f"#{html.escape(str(raw_peak))}"
     weeks = html.escape(str(item.get("weeks", "—")))
     history_rows = []
@@ -223,8 +249,8 @@ def trend_prerender(item: dict) -> str:
         '<div class="seo-prerender"><header><a href="/">В ЧАРТЕ</a></header><main>'
         f'<p><a href="/category/{category_id}">{category}</a></p>'
         f"<h1>{title}</h1><p>{subtitle}</p>"
-        '<dl class="seo-trend-stats">'
-        f"<dt>Текущая позиция</dt><dd>{rank}</dd>"
+        f'{status}<dl class="seo-trend-stats">'
+        f"<dt>{label or 'Текущая позиция'}</dt><dd>{rank}</dd>"
         f"<dt>Лучшее место</dt><dd>{peak}</dd>"
         f"<dt>Недель в рейтинге</dt><dd>{weeks}</dd>"
         "</dl>"
@@ -319,6 +345,10 @@ def trend_html(index_html: str, item: dict, week=None) -> str:
     category = str(item.get("categoryLabel", ""))
     rank = item.get("rank")
     rank_text = f"место #{rank}" if rank is not None else "вне чарта"
+    label, outside = _rank_context(item)
+    if label and rank is not None:
+        prefix = "сейчас вне чарта, " if outside else ""
+        rank_text = f"{prefix}{label.lower()} — #{rank}"
     peak = item.get("peak")
     peak_text = f"#{peak}" if peak is not None else "—"
     description = (

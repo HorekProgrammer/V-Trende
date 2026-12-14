@@ -168,6 +168,27 @@ class SeoDocumentTests(unittest.TestCase):
         self.assertEqual(len(descriptions), len(set(descriptions)))
         self.assertEqual(len(CATEGORY_META), 4)
 
+    def test_position_is_dated_when_selected_week_is_not_the_latest_release(self):
+        history = [
+            {"weekStart": "2026-11-16", "rank": 84},
+            {"weekStart": "2026-11-23", "rank": 86},
+            {"weekStart": "2026-11-30", "rank": None},
+        ]
+        item = {**FEED["global"][0], "sphere": "games", "categoryLabel": "Игры",
+                "peak": 84, "weeks": 2, "history": history, **history[1]}
+        rendered = trend_html(INDEX_HTML, item)
+        self.assertIn("Сейчас вне чарта", rendered)
+        self.assertIn("Последняя позиция за 23–29 ноября 2026</dt><dd>#86", rendered)
+        self.assertIn("сейчас вне чарта, последняя позиция за 23–29 ноября 2026 — #86", rendered)
+        self.assertNotIn("Текущая позиция", rendered)
+        older = trend_html(INDEX_HTML, {**item, **history[0]}, date(2026, 11, 16))
+        self.assertIn("Позиция за 16–22 ноября 2026</dt><dd>#84", older)
+        self.assertNotIn("Последняя позиция", older)
+        history.append({"weekStart": "2026-12-07", "rank": 33})
+        returned = trend_html(INDEX_HTML, {**item, **history[-1]})
+        self.assertIn("Текущая позиция</dt><dd>#33", returned)
+        self.assertNotIn("Сейчас вне чарта", trend_html(INDEX_HTML, item))
+
     def test_trend_html_contains_facts_history_links_and_metadata(self):
         item = {
             **FEED["global"][0],

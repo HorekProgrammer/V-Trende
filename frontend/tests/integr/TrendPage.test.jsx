@@ -69,6 +69,30 @@ describe('Интеграционный тест: Страница детальн
     );
   });
 
+  it('различает последнее место выбывшего тренда и место за выбранную неделю', async () => {
+    const history = [
+      { weekStart: '2026-11-16', rank: 84 },
+      { weekStart: '2026-11-23', rank: 86 },
+      { weekStart: '2026-11-30', rank: null },
+    ];
+    const item = { key: '123', title: 'Knightica', sphere: 'games', history, weeks: 2, peak: 84 };
+    global.fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ ...item, ...history[1] }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ...item, ...history[0] }) });
+    render(
+      <MemoryRouter initialEntries={['/trend/123']}>
+        <Routes><Route path="/trend/:id" element={<DetailPage />} /></Routes>
+      </MemoryRouter>
+    );
+    expect(await screen.findByText('Сейчас вне чарта')).toBeInTheDocument();
+    expect(screen.getByText('Последняя позиция за 23–29 ноября 2026')).toBeInTheDocument();
+    expect(screen.queryByText('Текущая позиция')).not.toBeInTheDocument();
+    expect(document.querySelector('meta[name="description"]').content).toContain('последняя позиция за 23–29 ноября 2026 — #86');
+    fireEvent.click(screen.getByRole('button', { name: 'Предыдущая неделя' }));
+    expect(await screen.findByText('Позиция за 16–22 ноября 2026')).toBeInTheDocument();
+    expect(screen.getByText('Сейчас вне чарта')).toBeInTheDocument();
+    expect(document.querySelector('meta[name="description"]').content).toContain('позиция за 16–22 ноября 2026 — #84');
+  });
+
   it('должен показывать ошибку, если тренд не найден', async () => {
     global.fetch.mockResolvedValue({
       ok: false,
