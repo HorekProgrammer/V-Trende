@@ -4,18 +4,20 @@ const MONTHS =
   'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря',
 ];
 
-export function formatWeek(iso) 
+export function formatWeek(iso, withYear = false)
 {
   if (!iso) return '';
   const start = new Date(`${iso}T00:00:00`);
   const end = new Date(start);
   end.setDate(end.getDate() + 6);
 
-  if (start.getMonth() === end.getMonth()) 
+  const endYear = withYear ? ` ${end.getFullYear()}` : '';
+  const startYear = withYear && start.getFullYear() !== end.getFullYear() ? ` ${start.getFullYear()}` : '';
+  if (start.getMonth() === end.getMonth())
   {
-    return `${start.getDate()}–${end.getDate()} ${MONTHS[end.getMonth()]}`;
+    return `${start.getDate()}–${end.getDate()} ${MONTHS[end.getMonth()]}${endYear}`;
   }
-  return `${start.getDate()} ${MONTHS[start.getMonth()]} – ${end.getDate()} ${MONTHS[end.getMonth()]}`;
+  return `${start.getDate()} ${MONTHS[start.getMonth()]}${startYear} – ${end.getDate()} ${MONTHS[end.getMonth()]}${endYear}`;
 }
 
 export function formatDate(iso) 

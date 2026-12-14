@@ -106,11 +106,15 @@ function RatingInfo({ breakdown })
   );
 }
 
-export default function StatGrid({ item }) 
+export default function StatGrid({ item, rankLabel, outside })
 {
   const { first, peak } = firstAndPeak(item.history, item.weekStart);
   const stats = [
-    { value: item.rank == null ? 'Вне чарта' : `#${item.rank}`, label: 'Текущая позиция' },
+    {
+      value: item.rank == null ? 'Вне чарта' : `#${item.rank}`,
+      label: rankLabel || 'Текущая позиция',
+      note: outside ? 'Сейчас вне чарта' : null,
+    },
     {
       value: item.score == null ? '—' : item.score.toFixed(1),
       label: 'Итоговый рейтинг',
