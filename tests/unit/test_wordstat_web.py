@@ -1,3 +1,5 @@
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -5,7 +7,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
 
-from parser.wordstat.wordstat_parser import TABLE_URL, get_wordstat_count, _NoRedirect
+from parser.wordstat.wordstat_parser import TABLE_URL, WordstatSession, get_wordstat_count, _NoRedirect
 
 
 class WebTests(unittest.TestCase):
@@ -27,6 +29,46 @@ class WebTests(unittest.TestCase):
         self.build = transport.start()
         self.addCleanup(transport.stop)
         self.response = self.build.return_value.open.return_value.__enter__.return_value
+        self.build.return_value.open.side_effect = self._send
+
+    def _send(self, request, timeout):
+        processor = self.build.call_args.args[1]
+        processor.https_request(request)
+        return self.build.return_value.open.return_value
+
+    def test_batch_keeps_cookies_only_within_its_session(self):
+        self.response.read.return_value = b'{"response":{"table":{},"totalValue":42}}'
+        session = WordstatSession()
+        get_wordstat_count("one", session=session)
+        request = session.opener.open.call_args.args[0]
+        headers = Message()
+        headers.add_header("Set-Cookie", "extra=updated; Secure; Path=/")
+        headers.add_header("Set-Cookie", "i=new; Domain=.yandex.ru; Path=/; Secure")
+        self.response.info.return_value = headers
+        self.build.call_args.args[1].https_response(request, self.response)
+        get_wordstat_count("two", session=session)
+        self.build.assert_called_once()
+        cookies = session.opener.open.call_args.args[0].get_header("Cookie")
+        self.assertIn("extra=updated", cookies)
+        self.assertIn("i=new", cookies)
+        self.assertNotIn("fake-browser", cookies)
+        get_wordstat_count("three")
+        self.assertNotIn("extra=", self.build.return_value.open.call_args.args[0].get_header("Cookie"))
+
+    def test_http_diagnostics_do_not_log_the_response_body(self):
+        for status, body, expected in (
+            (403, b"captcha", "CAPTCHA"),
+            (403, b"INVALID_SIGNATURE", "WORDSTAT_CRC"),
+            (403, b"Forbidden", "Причина отказа не определена"),
+            (429, b"Too many requests", "Retry-After: 60"),
+        ):
+            with self.subTest(status=status, body=body):
+                self.build.return_value.open.side_effect = HTTPError(
+                    TABLE_URL, status, "Denied", {"Retry-After": "60"}, BytesIO(body + b" secret-token")
+                )
+                with self.assertRaisesRegex(RuntimeError, expected) as caught:
+                    get_wordstat_count("test")
+                self.assertNotIn("secret-token", str(caught.exception))
 
     def test_count_and_filters(self):
         self.response.read.return_value = b'{"response":{"table":{"isQueryInvalid":false},"totalValue":42}}'

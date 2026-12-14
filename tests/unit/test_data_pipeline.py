@@ -266,6 +266,26 @@ class RunAllFailureTests(unittest.TestCase):
 class WordstatBatchTests(unittest.TestCase):
     TRENDS = [{"category": "games", "match_key": f"g{i}", "query": f"игра {i}"} for i in range(4)]
 
+    def test_batch_checkpoints_and_saves_tail_on_denial(self):
+        trends = [{"category": "music", "match_key": str(i), "query": str(i)} for i in range(14)]
+        for backend, sizes in (("http://backend", [10, 3]), ("", [10, 13])):
+            with self.subTest(backend=backend), patch.object(wordstat_batch, "connect"), \
+                    patch.object(wordstat_batch, "pending_trends", return_value=trends), \
+                    patch.object(wordstat_batch, "WordstatSession") as session, \
+                    patch.object(wordstat_batch, "get_wordstat_count") as fetch, \
+                    patch.object(wordstat_batch, "sleep"), \
+                    patch.object(wordstat_batch, "_settings", return_value={"BACKEND_URL": backend}), \
+                    patch.object(wordstat_batch, "save_payload") as save, \
+                    patch("sys.stdout", new_callable=io.StringIO), redirect_stderr(io.StringIO()):
+                fetch.side_effect = [*range(13), RuntimeError("HTTP 403")]
+                self.assertEqual(wordstat_batch.main(["--save", "--defer-publish"]), 1)
+                session.assert_called_once()
+                self.assertTrue(all(call.kwargs["session"] is session.return_value for call in fetch.call_args_list))
+                payloads = [call.args[0] for call in save.call_args_list]
+                self.assertEqual([len(p["entries"]) for p in payloads], sizes)
+                self.assertTrue(all(p["publish"] is False for p in payloads))
+                self.assertEqual(payloads[-1]["entries"][-1]["search_count"], 12)
+
     def test_rejected_phrase_is_skipped(self):
         def fetch(query):
             if query == "игра 1":
@@ -294,6 +314,40 @@ class WordstatBatchTests(unittest.TestCase):
     def test_deferred_payload_does_not_request_publication(self):
         payload = wordstat_batch.build_payload(MONDAY, [], publish=False)
         self.assertIs(payload["publish"], False)
+
+    def test_exports_unique_phrases_and_imports_values_for_pending_trends(self):
+        trends = [self.TRENDS[0], {**self.TRENDS[1], "query": "игра 0"}, {**self.TRENDS[2], "query": "=игра"}]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "wordstat.csv"
+            self.assertEqual(wordstat_batch.export_pending(path, MONDAY, trends), 2)
+            template = path.read_text(encoding="utf-8-sig")
+            self.assertIn("2026-10-19,'=игра,\n", template)
+            self.assertEqual(wordstat_batch.import_counts(path, MONDAY, trends), [])
+            path.write_text(template.replace(",игра 0,\n", ",игра 0,1\u202f234\n"), encoding="utf-8-sig")
+            entries = wordstat_batch.import_counts(path, MONDAY, trends)
+        self.assertEqual([(entry["match_key"], entry["search_count"]) for entry in entries], [("g0", 1234), ("g1", 1234)])
+
+    def test_import_saves_without_web_requests_or_publication(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "wordstat.csv"
+            path.write_text("week_start;query;search_count\n19.10.2026;игра 0;0\n", encoding="utf-8-sig")
+            with patch.object(wordstat_batch, "connect"), \
+                    patch.object(wordstat_batch, "pending_trends", return_value=self.TRENDS), \
+                    patch.object(wordstat_batch, "collect") as collect, \
+                    patch.object(wordstat_batch, "save_payload") as save, redirect_stderr(io.StringIO()):
+                self.assertEqual(wordstat_batch.main(["--week", MONDAY.isoformat(), "--import-counts", str(path), "--save"]), 0)
+        collect.assert_not_called()
+        payload = save.call_args.args[0]
+        self.assertFalse(payload["publish"])
+        self.assertEqual(payload["entries"], [{**self.TRENDS[0], "search_count": 0}])
+
+    def test_import_rejects_wrong_week_or_conflicting_duplicate(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "wordstat.csv"
+            for content in ("2026-10-26,игра 0,3\n", "2026-10-19,игра 0,31\n2026-10-19,игра 0,32\n"):
+                path.write_text("week_start,query,search_count\n" + content, encoding="utf-8-sig")
+                with self.assertRaises(ValueError):
+                    wordstat_batch.import_counts(path, MONDAY, self.TRENDS)
 
     def test_transient_network_error_is_retried(self):
         calls = 0
