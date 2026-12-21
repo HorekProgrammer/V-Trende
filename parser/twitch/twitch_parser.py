@@ -4,6 +4,7 @@ import math
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
@@ -37,6 +38,8 @@ CHANNEL_DELAY_SECONDS = 1.0
 CHANNEL_WORKERS = 4
 RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_DELAY_SECONDS = 30
+PACE_RECOVERY_SECONDS = 120
+TRACKER_ACCESS_STATUSES = {401, 403, 429}
 CACHE_DIR = Path(__file__).resolve().parents[2] / "data" / "cache" / "twitch"
 MOSCOW_TZ = timezone(timedelta(hours=3))
 
@@ -52,14 +55,24 @@ class TrackerHTTPError(RuntimeError):
         self.status = status
 
 
+@dataclass
+class ProxyPacing:
+    interval: float = 0.0
+    next_request: float = 0.0
+    relax_at: float = 0.0
+
+
 class TrackerProxyRoute:
-    """Keep one preferred route for a run and switch to backup at most once."""
+    """Keep route-specific pacing and one provider-wide cooldown."""
 
     def __init__(self):
         self.primary = os.getenv("TWITCHTRACKER_PROXY", "").strip()
         self.backup = os.getenv("TWITCHTRACKER_PROXY_BACKUP", "").strip()
         self.active = self.primary
         self.lock = Lock()
+        self.resume_at = 0.0
+        self.backoff = 0
+        self.pacing: dict[str, ProxyPacing] = {}
 
     def switch_to_backup(self, failed_proxy: str, reason: str) -> bool:
         with self.lock:
@@ -69,6 +82,38 @@ class TrackerProxyRoute:
                 self.active = self.backup
                 print(f"TwitchTracker: switching to backup proxy ({reason}).", flush=True)
             return True
+
+    def wait(self) -> str:
+        while True:
+            with self.lock:
+                proxy = self.active
+                pace = self.pacing.setdefault(proxy, ProxyPacing())
+                now = monotonic()
+                delay = max(self.resume_at, pace.next_request) - now
+                if delay <= 0:
+                    if pace.interval and now >= pace.relax_at:
+                        pace.interval = pace.interval / 2 if pace.interval > CHANNEL_DELAY_SECONDS else 0.0
+                        pace.relax_at = now + PACE_RECOVERY_SECONDS
+                    pace.next_request = now + pace.interval
+                    return proxy
+            sleep(delay)
+
+    def throttle(self, proxy: str, retry_after: str | None):
+        delay = _retry_after_seconds(retry_after)
+        with self.lock:
+            now = monotonic()
+            pace = self.pacing.setdefault(proxy, ProxyPacing())
+            new_window = now >= self.resume_at
+            if new_window:
+                if now >= self.resume_at + PACE_RECOVERY_SECONDS:
+                    self.backoff = 0
+                self.resume_at = now + RATE_LIMIT_DELAY_SECONDS * (2 ** min(self.backoff, 2))
+                self.backoff += 1
+            if new_window or not pace.interval:
+                pace.interval = min(max(pace.interval * 2, 2 * CHANNEL_DELAY_SECONDS),
+                                    4 * CHANNEL_DELAY_SECONDS)
+            self.resume_at = max(self.resume_at, now + delay)
+            pace.relax_at = self.resume_at + PACE_RECOVERY_SECONDS
 
 
 def _retry_after_seconds(header: str | None) -> float:
@@ -85,40 +130,13 @@ def _retry_after_seconds(header: str | None) -> float:
 
 
 class ChannelRequests:
-    """Share the tracker cooldown and measurements across channel workers."""
+    """Share fragment metadata and measurements across channel workers."""
 
     def __init__(self, route: TrackerProxyRoute | None = None):
         self.route = route if route is not None else TrackerProxyRoute()
         self.lock = Lock()
-        self.resume_at = 0.0
-        self.backoff = 0
-        self.next_request = 0.0
         self.fragments = {}
         self.timings = {}
-
-    def wait(self):
-        started = monotonic()
-        while True:
-            with self.lock:
-                now = monotonic()
-                delay = max(self.resume_at, self.next_request) - now
-                if delay <= 0:
-                    if self.backoff:
-                        self.next_request = now + 2 * CHANNEL_DELAY_SECONDS
-                    break
-            sleep(delay)
-        if now > started and now - started >= 0.01:
-            self.record("cooldown_wait", now - started)
-
-    def throttle(self, retry_after: str | None):
-        self.record("http_429", 0.0)
-        with self.lock:
-            now = monotonic()
-            if now >= self.resume_at:
-                delay = RATE_LIMIT_DELAY_SECONDS * (2 ** min(self.backoff, 2))
-                self.backoff += 1
-                self.resume_at = now + delay
-            self.resume_at = max(self.resume_at, now + _retry_after_seconds(retry_after))
 
     def record(self, stage: str, elapsed: float):
         with self.lock:
@@ -126,7 +144,6 @@ class ChannelRequests:
             self.timings[stage] = (count + 1, seconds + elapsed)
 
     def read(self, request: Request, timeout: float, context: str, stage: str) -> str:
-        self.wait()
         started = monotonic()
         try:
             return _read(request, timeout, context, rate_limit_retries=0, channel_requests=self)
@@ -287,7 +304,11 @@ def _read(
     is_tracker = urlparse(request.full_url).hostname == "twitchtracker.com"
     attempt = 0
     while True:
-        proxy = route.active if is_tracker else ""
+        waiting_since = monotonic()
+        proxy = route.wait() if is_tracker else ""
+        waited = monotonic() - waiting_since
+        if channel_requests is not None and waited >= 0.01:
+            channel_requests.record("cooldown_wait", waited)
         try:
             if proxy:
                 response_context = build_opener(
@@ -302,25 +323,27 @@ def _read(
             retry_after = error.headers.get("Retry-After") if error.headers else None
             error.close()
             if status == 429:
-                if channel_requests is not None:
-                    channel_requests.throttle(retry_after)
                 if is_tracker:
-                    route.switch_to_backup(proxy, "HTTP 429")
+                    route.throttle(proxy, retry_after)
+                if channel_requests is not None:
+                    channel_requests.record("http_429", 0.0)
                 if attempt < rate_limit_retries:
-                    delay = _retry_after_seconds(retry_after) or RATE_LIMIT_DELAY_SECONDS * (2 ** attempt)
-                    sleep(delay)
+                    if not is_tracker:
+                        sleep(max(_retry_after_seconds(retry_after), RATE_LIMIT_DELAY_SECONDS * (2 ** attempt)))
                     attempt += 1
                     continue
-            elif is_tracker and (status == 407 or status == 403 and request.get_method() == "GET"):
-                if route.switch_to_backup(proxy, f"HTTP {status}"):
-                    if channel_requests is not None:
-                        channel_requests.wait()
-                    continue
+            elif is_tracker and status == 407 and route.switch_to_backup(proxy, "HTTP 407"):
+                continue
             raise TrackerHTTPError(status, context) from None
-        except (URLError, OSError):
+        except (URLError, OSError) as error:
+            # urllib can report a rejected CONNECT as a transport exception.
+            if tunnel := re.match(r"Tunnel connection failed: (\d{3})", str(getattr(error, "reason", error))):
+                status = int(tunnel[1])
+                if status in TRACKER_ACCESS_STATUSES:
+                    if is_tracker and status == 429:
+                        route.throttle(proxy, None)
+                    raise TrackerHTTPError(status, context) from None
             if is_tracker and route.switch_to_backup(proxy, "network failure"):
-                if channel_requests is not None:
-                    channel_requests.wait()
                 continue
             raise RuntimeError(f"TwitchTracker: ошибка сети или таймаут ({context}).") from None
         except UnicodeError:
@@ -334,7 +357,7 @@ def _fetch_ranking_page(page: int, timeout: float, route: TrackerProxyRoute | No
     try:
         html = _read(request, timeout, f"страница рейтинга {page}", route=route)
     except RuntimeError as error:
-        if "HTTP 403" not in str(error) and not route.active:
+        if (isinstance(error, TrackerHTTPError) and error.status in TRACKER_ACCESS_STATUSES) or not route.active:
             raise
         markdown = fetch_page_markdown(request.full_url, timeout=timeout)
         return parse_ranking_markdown(markdown, expected_start=expected_start)
@@ -541,14 +564,13 @@ def _fetch_channel_stats_from_tracker(slug: str, timeout: float, requests: Chann
     return _fetch_fragment(slug, channel_id, fragments_url, timeout, requests)
 
 
-def _fetch_channel_stats(slug: str, timeout: float, requests: ChannelRequests | None = None,
-                         *, retry: bool = False) -> dict:
+def _fetch_channel_stats(slug: str, timeout: float, requests: ChannelRequests | None = None) -> dict:
     requests = requests if requests is not None else ChannelRequests()
     profile_url = PROFILE_URL.format(channel=quote(slug))
     try:
         return _fetch_channel_stats_from_tracker(slug, timeout, requests)
     except RuntimeError as tracker_error:
-        if not retry and isinstance(tracker_error, TrackerHTTPError) and tracker_error.status == 429:
+        if isinstance(tracker_error, TrackerHTTPError) and tracker_error.status in TRACKER_ACCESS_STATUSES:
             raise
         started = monotonic()
         try:
@@ -655,7 +677,7 @@ def _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache
                     for slug in missing[offset:offset + CHANNEL_WORKERS]:
                         if started:
                             sleep(CHANNEL_DELAY_SECONDS)
-                        future = executor.submit(_fetch_channel_stats, slug, timeout, requests, retry=retry)
+                        future = executor.submit(_fetch_channel_stats, slug, timeout, requests)
                         futures[future] = slug
                         started = True
                     for future in as_completed(futures):
