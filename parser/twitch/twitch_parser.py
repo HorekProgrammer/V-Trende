@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from parser.common.covers import twitch_avatar_url
+from parser.common.upload import _settings
 
 from .avatars import fill_missing_avatars
 
@@ -53,6 +54,11 @@ class TrackerHTTPError(RuntimeError):
     def __init__(self, status: int, context: str):
         super().__init__(f"TwitchTracker: HTTP {status} ({context}).")
         self.status = status
+
+
+class ProfileLoginRequired(TrackerHTTPError):
+    def __init__(self, context: str):
+        super().__init__(401, f"{context}, проверьте сессию TWITCHTRACKER_COOKIE")
 
 
 @dataclass
@@ -134,6 +140,11 @@ class ChannelRequests:
 
     def __init__(self, route: TrackerProxyRoute | None = None):
         self.route = route if route is not None else TrackerProxyRoute()
+        self._cookie = (_settings().get("TWITCHTRACKER_COOKIE") or "").strip()
+        if self._cookie and (
+            "=" not in self._cookie or not self._cookie.isascii() or not self._cookie.isprintable()
+        ):
+            raise RuntimeError("TwitchTracker: неверный формат TWITCHTRACKER_COOKIE.")
         self.lock = Lock()
         self.fragments = {}
         self.timings = {}
@@ -144,9 +155,17 @@ class ChannelRequests:
             self.timings[stage] = (count + 1, seconds + elapsed)
 
     def read(self, request: Request, timeout: float, context: str, stage: str) -> str:
+        target = urlparse(request.full_url)
+        if self._cookie and target.scheme == "https" and target.netloc.lower() == "twitchtracker.com":
+            # Keep the authenticated session on the original HTTPS request only.
+            request.add_unredirected_header("Cookie", self._cookie)
         started = monotonic()
         try:
             return _read(request, timeout, context, rate_limit_retries=0, channel_requests=self)
+        except TrackerHTTPError as error:
+            if stage == "profile" and error.status == 401:
+                raise ProfileLoginRequired(context) from None
+            raise
         finally:
             self.record(stage, monotonic() - started)
 
@@ -674,6 +693,7 @@ def _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache
                 errors = {}
                 for offset in range(0, len(missing), CHANNEL_WORKERS):
                     futures = {}
+                    login_errors = []
                     for slug in missing[offset:offset + CHANNEL_WORKERS]:
                         if started:
                             sleep(CHANNEL_DELAY_SECONDS)
@@ -686,11 +706,16 @@ def _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache
                             stats = future.result()
                         except RuntimeError as error:
                             errors[slug] = error
+                            if isinstance(error, ProfileLoginRequired):
+                                login_errors.append(error)
                             continue
                         stats_by_slug[slug] = stats
                         if cache_path is not None:
                             cache[slug] = stats
                             _save_stats_cache(cache_path, cache)
+                    # Drain the batch before stopping so completed results survive a session expiry.
+                    if len(login_errors) == len(futures):
+                        raise login_errors[0]
                 if not errors:
                     return
                 missing = [slug for slug in missing if slug in errors]

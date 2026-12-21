@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, call, patch
 from urllib.error import HTTPError, URLError
-from urllib.request import Request
+from urllib.request import HTTPRedirectHandler, Request
 
 from parser.twitch import (
     get_russian_twitch_ranking,
@@ -428,6 +428,7 @@ class TwitchTests(unittest.TestCase):
             self.assertEqual(len(get_russian_twitch_ranking(1)), 1)
         pause.assert_called_once_with(30)
 
+    @patch.dict(os.environ, {"TWITCHTRACKER_COOKIE": ""})
     @patch("parser.twitch.twitch_parser.urlopen")
     def test_fetches_profile_and_fragments_without_cookies(self, open_url):
         url = "https://twitchtracker.com/strogo/fragments?expires=1&signature=abc"
@@ -444,6 +445,51 @@ class TwitchTests(unittest.TestCase):
         self.assertEqual(fragments_request.data, b"id=233741947")
         self.assertIsNone(profile_request.get_header("Cookie"))
         self.assertIsNone(fragments_request.get_header("Cookie"))
+
+    @patch.dict(os.environ, {"TWITCHTRACKER_COOKIE": "session=test"})
+    @patch("parser.twitch.twitch_parser.urlopen")
+    def test_tracker_session_is_scoped_to_https_profiles_and_fragments(self, open_url):
+        url = "https://twitchtracker.com/strogo/fragments?expires=1&signature=abc"
+        profile = "<script>window.channel={id:42}</script>" + ecs({"fragments": url})
+        open_url.side_effect = [response(profile), response(weekly_html()), response(""), response("")]
+        requests = ChannelRequests()
+        stats = _fetch_channel_stats("strogo", 9, requests)
+        self.assertEqual(stats["average_viewers"], 35991)
+        for item in open_url.call_args_list:
+            self.assertEqual(item.args[0].get_header("Cookie"), "session=test")
+        original = open_url.call_args_list[0].args[0]
+        redirect = HTTPRedirectHandler().redirect_request(
+            original, None, 302, "", {}, "https://example.org/"
+        )
+        self.assertIsNone(redirect.get_header("Cookie"))
+        for target in ("http://twitchtracker.com/example", "https://twitchtracker.com.example.org/"):
+            request = Request(target)
+            requests.read(request, 9, "test", "profile")
+            self.assertIsNone(request.get_header("Cookie"))
+
+    @patch.dict(os.environ, {"TWITCHTRACKER_COOKIE": "session=test\r\nInjected: value"})
+    def test_rejects_malformed_session_without_logging_it(self):
+        with self.assertRaisesRegex(RuntimeError, "TWITCHTRACKER_COOKIE") as failure:
+            ChannelRequests()
+        self.assertNotIn("session=test", str(failure.exception))
+
+    @patch.dict(os.environ, {"TWITCHTRACKER_COOKIE": "session=test"})
+    @patch("parser.twitch.twitch_parser.CHANNEL_WORKERS", 1)
+    @patch("parser.twitch.twitch_parser.sleep")
+    @patch("parser.twitch.twitch_parser._fetch_personal_candidates")
+    @patch("parser.twitch.twitch_parser.urlopen")
+    def test_expired_session_preserves_completed_channels(self, open_url, candidates, _pause):
+        candidates.return_value = [{"_slug": name} for name in ("one", "two", "three")]
+        open_url.side_effect = [response(weekly_html()), HTTPError(
+            "https://twitchtracker.com/two", 401, "unauthorized", {}, None
+        )]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "week.json"
+            with self.assertRaisesRegex(TrackerHTTPError, "HTTP 401.*TWITCHTRACKER_COOKIE") as failure:
+                get_russian_twitch_ranking(3, cache_path=path)
+            self.assertNotIn("session=test", str(failure.exception))
+            self.assertEqual(list(json.loads(path.read_text(encoding="utf-8"))), ["one"])
+        self.assertEqual(open_url.call_count, 2)
 
     @patch("parser.twitch.twitch_parser.fetch_page_markdown", return_value=weekly_markdown())
     @patch("parser.twitch.twitch_parser.urlopen")
