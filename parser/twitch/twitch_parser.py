@@ -4,6 +4,7 @@ import math
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -64,6 +65,7 @@ class ProfileLoginRequired(TrackerHTTPError):
 @dataclass
 class ProxyPacing:
     interval: float = 0.0
+    quota_interval: float = 0.0
     next_request: float = 0.0
     relax_at: float = 0.0
 
@@ -74,6 +76,13 @@ class TrackerProxyRoute:
     def __init__(self):
         self.primary = os.getenv("TWITCHTRACKER_PROXY", "").strip()
         self.backup = os.getenv("TWITCHTRACKER_PROXY_BACKUP", "").strip()
+        preferred = os.getenv("TWITCHTRACKER_PREFERRED_PROXY", "").strip().lower() or "primary"
+        if preferred == "backup":
+            if not self.backup:
+                raise ValueError("TwitchTracker: не задан TWITCHTRACKER_PROXY_BACKUP.")
+            self.primary, self.backup = self.backup, self.primary
+        elif preferred != "primary":
+            raise ValueError("TWITCHTRACKER_PREFERRED_PROXY должен быть primary или backup.")
         self.active = self.primary
         self.lock = Lock()
         self.resume_at = 0.0
@@ -100,9 +109,34 @@ class TrackerProxyRoute:
                     if pace.interval and now >= pace.relax_at:
                         pace.interval = pace.interval / 2 if pace.interval > CHANNEL_DELAY_SECONDS else 0.0
                         pace.relax_at = now + PACE_RECOVERY_SECONDS
-                    pace.next_request = now + pace.interval
+                    pace.next_request = now + max(pace.interval, pace.quota_interval)
                     return proxy
             sleep(delay)
+
+    def observe_quota(self, proxy: str, headers):
+        # A channel can cost two requests (profile and weekly statistics).
+        # Space both across workers, and reserve room for in-flight requests.
+        try:
+            limit = int(headers.get("X-RateLimit-Limit"))
+            remaining = int(headers.get("X-RateLimit-Remaining"))
+        except (TypeError, ValueError):
+            return
+        if limit <= 0 or not 0 <= remaining < limit:
+            return
+        interval = CHANNEL_DELAY_SECONDS
+        if remaining <= CHANNEL_WORKERS:
+            interval *= 4
+        elif remaining <= limit / 4:
+            interval *= 2
+        with self.lock:
+            now = monotonic()
+            pace = self.pacing.setdefault(proxy, ProxyPacing())
+            if interval > pace.quota_interval:
+                pace.next_request = max(pace.next_request, now + interval)
+            pace.quota_interval = interval
+            if remaining == 0:
+                delay = max(RATE_LIMIT_DELAY_SECONDS, _retry_after_seconds(headers.get("Retry-After")))
+                self.resume_at = max(self.resume_at, now + delay)
 
     def throttle(self, proxy: str, retry_after: str | None):
         delay = _retry_after_seconds(retry_after)
@@ -330,12 +364,15 @@ def _read(
             channel_requests.record("cooldown_wait", waited)
         try:
             if proxy:
+                # ProxyHandler mutates the tunnel destination and authorization on the request.
                 response_context = build_opener(
                     ProxyHandler({"http": proxy, "https": proxy})
-                ).open(request, timeout=timeout)
+                ).open(deepcopy(request), timeout=timeout)
             else:
                 response_context = urlopen(request, timeout=timeout)
             with response_context as response:
+                if is_tracker:
+                    route.observe_quota(proxy, response.headers)
                 return response.read().decode("utf-8")
         except HTTPError as error:
             status = error.code

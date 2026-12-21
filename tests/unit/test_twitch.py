@@ -198,6 +198,63 @@ class TwitchTests(unittest.TestCase):
     @patch.dict(os.environ, {
         "TWITCHTRACKER_PROXY": "http://primary.invalid:8080",
         "TWITCHTRACKER_PROXY_BACKUP": "http://backup.invalid:8080",
+        "TWITCHTRACKER_PREFERRED_PROXY": "backup",
+    })
+    @patch("parser.twitch.twitch_parser.build_opener")
+    def test_twitch_prefers_backup_without_changing_shared_proxy(self, build):
+        def fail_tunnel(request, timeout):
+            request.set_proxy("backup.invalid:8080", "http")
+            request.add_header("Proxy-Authorization", "example")
+            raise URLError("unavailable")
+
+        first, second = MagicMock(), MagicMock()
+        first.open.side_effect = fail_tunnel
+        second.open.return_value = response(page())
+        build.side_effect = [first, second]
+        route = TrackerProxyRoute()
+        self.assertEqual(route.active, os.environ["TWITCHTRACKER_PROXY_BACKUP"])
+        self.assertEqual(len(_fetch_ranking_page(1, 9, route)), 50)
+        self.assertEqual(route.active, "http://primary.invalid:8080")
+        self.assertEqual(os.environ["TWITCHTRACKER_PROXY"], "http://primary.invalid:8080")
+        retry = second.open.call_args.args[0]
+        self.assertEqual(retry.host, "twitchtracker.com")
+        self.assertIsNone(retry.get_header("Proxy-authorization"))
+
+    def test_invalid_proxy_preference_fails_before_network(self):
+        for preference in ("backup", "unknown"):
+            with self.subTest(preference=preference), patch.dict(os.environ, {
+                "TWITCHTRACKER_PREFERRED_PROXY": preference, "TWITCHTRACKER_PROXY_BACKUP": ""
+            }):
+                with self.assertRaisesRegex(ValueError, "TWITCHTRACKER_"):
+                    TrackerProxyRoute()
+
+    @patch("parser.twitch.twitch_parser.monotonic", return_value=100)
+    def test_quota_pacing_tracks_remaining_budget_and_resets_after_refill(self, clock):
+        route = TrackerProxyRoute()
+        def observe(remaining):
+            route.observe_quota(route.active, {
+                "X-RateLimit-Limit": "70", "X-RateLimit-Remaining": str(remaining)
+            })
+
+        observe(60)
+        pace = route.pacing[route.active]
+        self.assertEqual(pace.next_request, 101)
+        clock.return_value = 101
+        observe(15)
+        self.assertEqual(pace.next_request, 103)
+        observe(4)
+        self.assertEqual(pace.next_request, 105)
+        observe("invalid")
+        self.assertEqual(pace.quota_interval, 4)
+        observe(0)
+        self.assertEqual(route.resume_at, 131)
+        clock.return_value = 131
+        observe(69)
+        self.assertEqual(pace.quota_interval, 1)
+
+    @patch.dict(os.environ, {
+        "TWITCHTRACKER_PROXY": "http://primary.invalid:8080",
+        "TWITCHTRACKER_PROXY_BACKUP": "http://backup.invalid:8080",
     })
     @patch("parser.twitch.twitch_parser.sleep")
     @patch("parser.twitch.twitch_parser.build_opener")
