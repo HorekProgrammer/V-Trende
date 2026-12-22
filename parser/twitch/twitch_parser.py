@@ -722,6 +722,9 @@ def _save_stats_cache(path: Path, cache: dict[str, dict]) -> None:
 
 def _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache, route):
     requests = ChannelRequests(route)
+    total = len(stats_by_slug) + len(missing)
+    if cache_path is not None:
+        print(f"[twitch] прогресс: {len(stats_by_slug)}/{total}", flush=True)
     started = False
     start_time = monotonic()
     try:
@@ -750,6 +753,7 @@ def _collect_missing_channels(missing, timeout, stats_by_slug, cache_path, cache
                         if cache_path is not None:
                             cache[slug] = stats
                             _save_stats_cache(cache_path, cache)
+                            print(f"[twitch] прогресс: {len(stats_by_slug)}/{total}", flush=True)
                     # Drain the batch before stopping so completed results survive a session expiry.
                     if len(login_errors) == len(futures):
                         raise login_errors[0]

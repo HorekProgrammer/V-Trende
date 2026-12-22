@@ -48,13 +48,16 @@ FROM current_trends w
 JOIN trends t ON t.id = w.trend_id
 LEFT JOIN trend_search_stats s ON s.trend_id = t.id AND s.week_start = %s
 WHERE s.trend_id IS NULL
-  AND t.category <> 'games'
+  AND t.category = ANY(%s)
 ORDER BY t.category, t.title, t.id
 """
 
 
-def pending_trends(conn, week: date) -> list[dict]:
-    rows = conn.execute(_PENDING_TRENDS, (week, week)).fetchall()
+DEFAULT_CATEGORIES = ("music", "movies", "streamers")
+
+
+def pending_trends(conn, week: date, categories=DEFAULT_CATEGORIES) -> list[dict]:
+    rows = conn.execute(_PENDING_TRENDS, (week, week, list(categories))).fetchall()
     return [
         {
             "category": category,
@@ -171,11 +174,12 @@ def build_payload(week: date, entries: list[dict], *, publish: bool = True) -> d
     return payload
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, progress_label: str | None = None) -> int:
     cli = argparse.ArgumentParser(description="Собрать Wordstat для всех объектов чартов недели")
     cli.add_argument("--week", type=date.fromisoformat, help="Понедельник недели; по умолчанию текущая")
     cli.add_argument("--max", type=int, help="Не больше N запросов (для проверки)")
     cli.add_argument("--browser", action="store_true", help="Получать данные через Chromium")
+    cli.add_argument("--categories", nargs="+", choices=(*DEFAULT_CATEGORIES, "games"))
     cli.add_argument("--save", action="store_true", help="Сохранить результат")
     cli.add_argument("--defer-publish", action="store_true",
                      help="Сохранить Wordstat без публикации нового рейтинга")
@@ -192,11 +196,19 @@ def main(argv: list[str] | None = None) -> int:
     def log(message):
         print(message, file=sys.stderr, flush=True)
 
+    def report_error(message):
+        prefix = f"[{progress_label}] ОШИБКА: " if progress_label else ""
+        log(prefix + message)
+
+    def progress(done, total):
+        if progress_label:
+            log(f"[{progress_label}] прогресс: {done}/{total}")
+
     try:
         with connect() as conn:
-            trends = pending_trends(conn, week)
+            trends = pending_trends(conn, week, args.categories) if args.categories else pending_trends(conn, week)
     except DatabaseConfigError as error:
-        log(f"Ошибка: {error}")
+        report_error(f"Ошибка: {error}")
         return 1
     if args.max is not None:
         trends = trends[:max(args.max, 0)]
@@ -222,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
         log(f"Подходящих значений в CSV: {len(entries)} из {len(trends)} объектов.")
         return 0
 
+    progress(0, len(trends))
     if not trends:
         log(f"За неделю {week} собирать нечего: чартов нет или Wordstat уже собран.")
         if args.save:
@@ -244,6 +257,7 @@ def main(argv: list[str] | None = None) -> int:
         batch = entries[saved:] if backend else entries.copy()
         save_payload(build_payload(week, batch, publish=False))
         saved = len(entries)
+        progress(saved, len(trends))
         log(f"Wordstat: сохранено {saved} из {len(trends)}.")
 
     try:
@@ -254,24 +268,26 @@ def main(argv: list[str] | None = None) -> int:
         with reader as fetch:
             entries, stopped = collect(trends, fetch=fetch, log=log, checkpoint=checkpoint if args.save else None)
     except SaveError as error:
-        log(f"Ошибка промежуточного сохранения Wordstat: {error}")
+        report_error(f"Ошибка промежуточного сохранения Wordstat: {error}")
         return 1
     except (ValueError, RuntimeError) as error:
-        log(f"Сбор Wordstat остановлен: {error}")
+        report_error(f"Сбор Wordstat остановлен: {error}")
         return 1
     if stopped:
-        log(f"Сбор остановлен: {stopped}")
+        report_error(f"Сбор остановлен: {stopped}")
 
     payload = build_payload(week, entries, publish=not args.defer_publish)
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    if not progress_label:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     if args.save and entries and (saved < len(entries) or not args.defer_publish):
         try:
             remaining = entries[saved:] if backend else entries
             log(save_payload({**payload, "entries": remaining}))
         except SaveError as error:
-            log(f"Ошибка сохранения: {error}")
+            report_error(f"Ошибка сохранения: {error}")
             return 1
     log(f"Получено значений: {len(entries)} из {len(trends)}.")
+    progress(len(entries), len(trends))
     return 1 if stopped else 0
 
 

@@ -1,0 +1,15 @@
+[Unit]
+Description=Handle V-Trende Telegram status buttons
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/v-trende
+ExecStart=/usr/bin/docker compose --env-file deploy/.env --profile scheduler -f deploy/docker-compose.yml run --rm --no-TTY --no-deps parser python -m parser.telegram_status
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target
