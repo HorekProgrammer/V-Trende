@@ -24,6 +24,7 @@ TWITCH_RETRY_RE = re.compile(r"^TwitchTracker: retrying (\d+) channels after fir
 TWITCH_PROXY_RE = re.compile(r"^TwitchTracker: switching to backup proxy \((HTTP \d{3}|network error|timeout)\)\.$")
 TWITCH_TIMING_RE = re.compile(r"^TwitchTracker: channel collection (\d+\.\d+)s \(counts/cumulative worker time: (.+)\)$")
 TWITCH_REQUEST_RE = re.compile(r"(fragments|profile)=(\d+)/(\d+\.\d+)s")
+STAGE_RE = re.compile(r"^\[([a-z_]+)] (запуск…|OK|ОШИБКА|прогресс: \d+/\d+)(?:$|:.*)")
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class PrepareRun:
     code: int | None
     errors: tuple[tuple[str, str], ...]
     twitch_lines: tuple[str, ...] = ()
+    stages: tuple[tuple[str, str], ...] = ()
 
     @property
     def week(self) -> date:
@@ -52,6 +54,7 @@ def parse_latest_prepare(text: str) -> PrepareRun | None:
     code = None
     errors: list[tuple[str, str]] = []
     twitch_lines: list[str] = []
+    stages = []
     for line in lines[index + 1:]:
         if START_RE.match(line):
             break
@@ -65,7 +68,9 @@ def parse_latest_prepare(text: str) -> PrepareRun | None:
             errors.append((error.group("name"), error.group("message")))
         if line.startswith(("[twitch]", "TwitchTracker:")):
             twitch_lines.append(line)
-    return PrepareRun(started_at, finished_at, code, tuple(errors), tuple(twitch_lines))
+        if stage := STAGE_RE.match(line):
+            stages.append(stage.groups())
+    return PrepareRun(started_at, finished_at, code, tuple(errors), tuple(twitch_lines), tuple(stages))
 
 
 def latest_prepare(log_dir: Path = LOG_DIR) -> PrepareRun | None:
