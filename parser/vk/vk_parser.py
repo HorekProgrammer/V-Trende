@@ -2,6 +2,7 @@ import html
 import json
 import math
 import os
+import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -38,9 +39,9 @@ def _saved_session() -> dict:
     return {key: str(value) for key, value in data.items() if key.startswith("VK_")}
 
 
-def _credentials() -> dict:
+def _credentials(config: dict) -> dict:
     """Значения из .env и окружения важнее сохранённой сессии; сессия заполняет пустые."""
-    explicit = {key: value for key, value in _settings().items() if value}
+    explicit = {key: value for key, value in config.items() if value}
     return {**_saved_session(), **explicit}
 
 
@@ -132,7 +133,27 @@ def get_vk_chart(limit: int | None = None, *, timeout: float = 30) -> list[dict]
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout должен быть положительным конечным числом.")
 
-    settings = _credentials()
+    config = _settings()
+    refresh_error = None
+    if config.get("VK_REFRESH_BROWSER_SESSION") == "1":
+        from .login import login
+
+        try:
+            session = login(timeout, headless=True)
+            return _fetch_chart({**config, **session}, limit, timeout)
+        except (RuntimeError, ValueError, OSError) as error:
+            refresh_error = error
+            print(f"VK Музыка: обновление через Chromium не удалось. {error}", file=sys.stderr, flush=True)
+
+    try:
+        return _fetch_chart(_credentials(config), limit, timeout)
+    except (RuntimeError, ValueError) as error:
+        if refresh_error:
+            raise RuntimeError(f"VK Музыка: сбор из профиля и с настроенной сессией не удался. {error}") from None
+        raise
+
+
+def _fetch_chart(settings: dict, limit: int | None, timeout: float) -> list[dict]:
     remixsid = _validate_cookie(settings.get("VK_REMIXSID") or "", "VK_REMIXSID")
     remixnsid = _validate_cookie(settings.get("VK_REMIXNSID") or "", "VK_REMIXNSID")
     user_agent = (settings.get("VK_USER_AGENT") or "").strip()
