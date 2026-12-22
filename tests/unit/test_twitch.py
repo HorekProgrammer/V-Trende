@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, call, patch
 from urllib.error import HTTPError, URLError
-from urllib.request import Request
+from urllib.request import HTTPRedirectHandler, Request
 
 from parser.twitch import (
     get_russian_twitch_ranking,
@@ -198,33 +198,91 @@ class TwitchTests(unittest.TestCase):
     @patch.dict(os.environ, {
         "TWITCHTRACKER_PROXY": "http://primary.invalid:8080",
         "TWITCHTRACKER_PROXY_BACKUP": "http://backup.invalid:8080",
+        "TWITCHTRACKER_PREFERRED_PROXY": "backup",
+    })
+    @patch("parser.twitch.twitch_parser.build_opener")
+    def test_twitch_prefers_backup_without_changing_shared_proxy(self, build):
+        def fail_tunnel(request, timeout):
+            request.set_proxy("backup.invalid:8080", "http")
+            request.add_header("Proxy-Authorization", "example")
+            raise URLError("unavailable")
+
+        first, second = MagicMock(), MagicMock()
+        first.open.side_effect = fail_tunnel
+        second.open.return_value = response(page())
+        build.side_effect = [first, second]
+        route = TrackerProxyRoute()
+        self.assertEqual(route.active, os.environ["TWITCHTRACKER_PROXY_BACKUP"])
+        self.assertEqual(len(_fetch_ranking_page(1, 9, route)), 50)
+        self.assertEqual(route.active, "http://primary.invalid:8080")
+        self.assertEqual(os.environ["TWITCHTRACKER_PROXY"], "http://primary.invalid:8080")
+        retry = second.open.call_args.args[0]
+        self.assertEqual(retry.host, "twitchtracker.com")
+        self.assertIsNone(retry.get_header("Proxy-authorization"))
+
+    def test_invalid_proxy_preference_fails_before_network(self):
+        for preference in ("backup", "unknown"):
+            with self.subTest(preference=preference), patch.dict(os.environ, {
+                "TWITCHTRACKER_PREFERRED_PROXY": preference, "TWITCHTRACKER_PROXY_BACKUP": ""
+            }):
+                with self.assertRaisesRegex(ValueError, "TWITCHTRACKER_"):
+                    TrackerProxyRoute()
+
+    @patch("parser.twitch.twitch_parser.monotonic", return_value=100)
+    def test_quota_pacing_tracks_remaining_budget_and_resets_after_refill(self, clock):
+        route = TrackerProxyRoute()
+        def observe(remaining):
+            route.observe_quota(route.active, {
+                "X-RateLimit-Limit": "70", "X-RateLimit-Remaining": str(remaining)
+            })
+
+        observe(60)
+        pace = route.pacing[route.active]
+        self.assertEqual(pace.next_request, 101)
+        clock.return_value = 101
+        observe(15)
+        self.assertEqual(pace.next_request, 103)
+        observe(4)
+        self.assertEqual(pace.next_request, 105)
+        observe("invalid")
+        self.assertEqual(pace.quota_interval, 4)
+        observe(0)
+        self.assertEqual(route.resume_at, 131)
+        clock.return_value = 131
+        observe(69)
+        self.assertEqual(pace.quota_interval, 1)
+
+    @patch.dict(os.environ, {
+        "TWITCHTRACKER_PROXY": "http://primary.invalid:8080",
+        "TWITCHTRACKER_PROXY_BACKUP": "http://backup.invalid:8080",
     })
     @patch("parser.twitch.twitch_parser.sleep")
     @patch("parser.twitch.twitch_parser.build_opener")
-    def test_rank_switch_waits_for_retry_after(self, build, pause):
-        primary, backup = MagicMock(), MagicMock()
-        primary.open.side_effect = HTTPError(RANKING_URL, 429, "", {"Retry-After": "45"}, None)
-        def open_backup(*args, **kwargs):
-            pause.assert_called_once_with(45)
-            return response(page())
-
-        backup.open.side_effect = open_backup
-        build.side_effect = [primary, backup]
-        self.assertEqual(len(_fetch_ranking_page(1, 9)), 50)
+    def test_rank_retries_same_route_after_retry_after(self, build, pause):
+        build.return_value.open.side_effect = [
+            HTTPError(RANKING_URL, 429, "", {"Retry-After": "45"}, None),
+            response(page()),
+        ]
+        route = TrackerProxyRoute()
+        with patch("parser.twitch.twitch_parser.monotonic", return_value=100) as clock:
+            pause.side_effect = lambda seconds: setattr(clock, "return_value", clock.return_value + seconds)
+            self.assertEqual(len(_fetch_ranking_page(1, 9, route)), 50)
+        pause.assert_called_once_with(45)
+        self.assertEqual(route.active, route.primary)
 
     @patch.dict(os.environ, {
         "TWITCHTRACKER_PROXY": "http://primary.invalid:8080",
         "TWITCHTRACKER_PROXY_BACKUP": "http://backup.invalid:8080",
     })
     @patch("parser.twitch.twitch_parser.build_opener")
-    def test_channel_rate_limit_preserves_worker_cooldown_after_switch(self, build):
+    def test_channel_rate_limit_preserves_worker_cooldown_without_switch(self, build):
         build.return_value.open.side_effect = HTTPError(RANKING_URL, 429, "", {"Retry-After": "90"}, None)
         requests = ChannelRequests()
         with patch("parser.twitch.twitch_parser.monotonic", return_value=100):
             with self.assertRaises(TrackerHTTPError):
                 _read(Request(RANKING_URL), 9, "channel", rate_limit_retries=0, channel_requests=requests)
-        self.assertEqual(requests.resume_at, 190)
-        self.assertEqual(requests.route.active, "http://backup.invalid:8080")
+        self.assertEqual(requests.route.resume_at, 190)
+        self.assertEqual(requests.route.active, "http://primary.invalid:8080")
         build.assert_called_once()
 
     def test_rejects_missing_invalid_and_nonsequential_rows(self):
@@ -323,7 +381,7 @@ class TwitchTests(unittest.TestCase):
         self, open_url, pause, _classify, fetch_stats
     ):
         open_url.side_effect = [response(page()), response(page(51)), response(page(101))]
-        fetch_stats.side_effect = lambda slug, timeout, requests, *, retry: {
+        fetch_stats.side_effect = lambda slug, timeout, requests: {
             "hours_streamed": int(slug.split("_")[1]),
             "average_viewers": 2,
             "peak_viewers": 3,
@@ -347,7 +405,7 @@ class TwitchTests(unittest.TestCase):
         self.assertTrue(all(request.get_header("Cookie") is None for request in requests))
         self.assertCountEqual(
             fetch_stats.call_args_list,
-            [call(f"channel_{number}", 12, ANY, retry=False) for number in range(1, 126)],
+            [call(f"channel_{number}", 12, ANY) for number in range(1, 126)],
         )
         self.assertEqual(pause.call_count, 124)
         pause.assert_called_with(1.0)
@@ -376,7 +434,7 @@ class TwitchTests(unittest.TestCase):
             fetch_stats.return_value = two
             result = get_russian_twitch_ranking(2, cache_path=cache)
 
-        fetch_stats.assert_called_once_with("two", 30, ANY, retry=False)
+        fetch_stats.assert_called_once_with("two", 30, ANY)
         self.assertEqual(result[0]["hours_watched"], 4)
         self.assertEqual(result[1]["hours_watched"], 40)
 
@@ -422,9 +480,12 @@ class TwitchTests(unittest.TestCase):
             "followers_per_hour": 6.0,
         }
 
-        self.assertEqual(len(get_russian_twitch_ranking(1)), 1)
+        with patch("parser.twitch.twitch_parser.monotonic", return_value=100) as clock:
+            pause.side_effect = lambda seconds: setattr(clock, "return_value", clock.return_value + seconds)
+            self.assertEqual(len(get_russian_twitch_ranking(1)), 1)
         pause.assert_called_once_with(30)
 
+    @patch.dict(os.environ, {"TWITCHTRACKER_COOKIE": ""})
     @patch("parser.twitch.twitch_parser.urlopen")
     def test_fetches_profile_and_fragments_without_cookies(self, open_url):
         url = "https://twitchtracker.com/strogo/fragments?expires=1&signature=abc"
@@ -442,36 +503,60 @@ class TwitchTests(unittest.TestCase):
         self.assertIsNone(profile_request.get_header("Cookie"))
         self.assertIsNone(fragments_request.get_header("Cookie"))
 
-    @patch("parser.twitch.twitch_parser.fetch_page_markdown", return_value=weekly_markdown())
+    @patch.dict(os.environ, {"TWITCHTRACKER_COOKIE": "session=test"})
     @patch("parser.twitch.twitch_parser.urlopen")
-    def test_uses_deepseek_fetch_when_profile_is_blocked(self, open_url, fetch_markdown):
-        open_url.side_effect = HTTPError("https://twitchtracker.com/strogo", 403, "denied", {}, None)
-        from parser.twitch.twitch_parser import _fetch_channel_stats
-
-        result = _fetch_channel_stats("strogo", 9)
-
-        self.assertEqual(result["total_followers"], 2_304_573)
-        fetch_markdown.assert_called_once_with("https://twitchtracker.com/strogo", timeout=9)
-
-    @patch("parser.twitch.twitch_parser.sleep")
-    @patch("parser.twitch.twitch_parser.fetch_page_markdown", return_value=weekly_markdown())
-    @patch("parser.twitch.twitch_parser.urlopen")
-    def test_channel_rate_limit_defers_fallback_to_retry(
-        self, open_url, fetch_markdown, pause
-    ):
-        open_url.side_effect = HTTPError(
-            "https://twitchtracker.com/strogo", 429, "rate limited", {}, None
+    def test_tracker_session_is_scoped_to_https_profiles_and_fragments(self, open_url):
+        url = "https://twitchtracker.com/strogo/fragments?expires=1&signature=abc"
+        profile = "<script>window.channel={id:42}</script>" + ecs({"fragments": url})
+        open_url.side_effect = [response(profile), response(weekly_html()), response(""), response("")]
+        requests = ChannelRequests()
+        stats = _fetch_channel_stats("strogo", 9, requests)
+        self.assertEqual(stats["average_viewers"], 35991)
+        for item in open_url.call_args_list:
+            self.assertEqual(item.args[0].get_header("Cookie"), "session=test")
+        original = open_url.call_args_list[0].args[0]
+        redirect = HTTPRedirectHandler().redirect_request(
+            original, None, 302, "", {}, "https://example.org/"
         )
-        from parser.twitch.twitch_parser import _fetch_channel_stats
+        self.assertIsNone(redirect.get_header("Cookie"))
+        for target in ("http://twitchtracker.com/example", "https://twitchtracker.com.example.org/"):
+            request = Request(target)
+            requests.read(request, 9, "test", "profile")
+            self.assertIsNone(request.get_header("Cookie"))
 
-        with self.assertRaises(TrackerHTTPError):
-            _fetch_channel_stats("strogo", 9)
+    @patch.dict(os.environ, {"TWITCHTRACKER_COOKIE": "session=test\r\nInjected: value"})
+    def test_rejects_malformed_session_without_logging_it(self):
+        with self.assertRaisesRegex(RuntimeError, "TWITCHTRACKER_COOKIE") as failure:
+            ChannelRequests()
+        self.assertNotIn("session=test", str(failure.exception))
+
+    @patch.dict(os.environ, {"TWITCHTRACKER_COOKIE": "session=test"})
+    @patch("parser.twitch.twitch_parser.CHANNEL_WORKERS", 1)
+    @patch("parser.twitch.twitch_parser.sleep")
+    @patch("parser.twitch.twitch_parser._fetch_personal_candidates")
+    @patch("parser.twitch.twitch_parser.urlopen")
+    def test_expired_session_preserves_completed_channels(self, open_url, candidates, _pause):
+        candidates.return_value = [{"_slug": name} for name in ("one", "two", "three")]
+        open_url.side_effect = [response(weekly_html()), HTTPError(
+            "https://twitchtracker.com/two", 401, "unauthorized", {}, None
+        )]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "week.json"
+            with self.assertRaisesRegex(TrackerHTTPError, "HTTP 401.*TWITCHTRACKER_COOKIE") as failure:
+                get_russian_twitch_ranking(3, cache_path=path)
+            self.assertNotIn("session=test", str(failure.exception))
+            self.assertEqual(list(json.loads(path.read_text(encoding="utf-8"))), ["one"])
+        self.assertEqual(open_url.call_count, 2)
+
+    @patch("parser.twitch.twitch_parser.fetch_page_markdown", return_value=weekly_markdown())
+    @patch("parser.twitch.twitch_parser.urlopen")
+    def test_access_denial_does_not_fetch_through_another_provider(self, open_url, fetch_markdown):
+        for status in (401, 403, 429):
+            with self.subTest(status=status):
+                open_url.side_effect = HTTPError("https://twitchtracker.com/strogo", status, "", {}, None)
+                with self.assertRaisesRegex(TrackerHTTPError, f"HTTP {status}"):
+                    _fetch_channel_stats("strogo", 9)
         fetch_markdown.assert_not_called()
-        result = _fetch_channel_stats("strogo", 9, retry=True)
-
-        self.assertEqual(result["average_viewers"], 36_889)
-        pause.assert_not_called()
-        fetch_markdown.assert_called_once_with("https://twitchtracker.com/strogo", timeout=9)
 
     @patch.dict("os.environ", {"TWITCHTRACKER_PROXY": "http://proxy.invalid:8080"})
     @patch("parser.twitch.twitch_parser.sleep")
@@ -485,12 +570,12 @@ class TwitchTests(unittest.TestCase):
     ):
         url = "https://twitchtracker.com/strogo/fragments?expires=1&signature=abc"
         profile = "<script>window.channel={id:233741947}</script>" + ecs({"fragments": url})
-        read.side_effect = [TrackerHTTPError(403, "profile"), profile, weekly_html()]
+        read.side_effect = [TrackerHTTPError(502, "profile"), profile, weekly_html()]
         from parser.twitch.twitch_parser import _fetch_channel_stats
 
-        with self.assertRaisesRegex(RuntimeError, "HTTP 403.*HTTP 404"):
+        with self.assertRaisesRegex(RuntimeError, "HTTP 502.*HTTP 404"):
             _fetch_channel_stats("strogo", 9)
-        result = _fetch_channel_stats("strogo", 9, retry=True)
+        result = _fetch_channel_stats("strogo", 9)
 
         self.assertEqual(result["average_viewers"], 35_991)
         fetch_markdown.assert_called_once()
@@ -507,27 +592,65 @@ class TwitchTests(unittest.TestCase):
     ):
         url = "https://twitchtracker.com/mirwana/fragments?expires=1&signature=abc"
         profile = "<script>window.channel={id:42}</script>" + ecs({"fragments": url})
-        read.side_effect = [TrackerHTTPError(403, "profile"), profile, weekly_html()]
+        read.side_effect = [TrackerHTTPError(502, "profile"), profile, weekly_html()]
         from parser.twitch.twitch_parser import _fetch_channel_stats
 
-        with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+        with self.assertRaisesRegex(RuntimeError, "HTTP 502"):
             _fetch_channel_stats("mirwana", 9)
-        result = _fetch_channel_stats("mirwana", 9, retry=True)
+        result = _fetch_channel_stats("mirwana", 9)
 
         self.assertEqual(result["average_viewers"], 35_991)
         fetch_markdown.assert_called_once()
 
     @patch("parser.twitch.twitch_parser.monotonic")
     def test_concurrent_429_responses_share_cooldown(self, clock):
-        requests = ChannelRequests()
+        route = TrackerProxyRoute()
         clock.return_value = 100
-        requests.throttle(None)
+        route.throttle(route.primary, None)
         clock.return_value = 102
-        requests.throttle(None)
-        self.assertEqual(requests.resume_at, 130)
+        route.throttle(route.primary, None)
+        self.assertEqual(route.resume_at, 130)
+        self.assertEqual(route.pacing[route.primary].interval, 2)
         clock.return_value = 130
-        requests.throttle(None)
-        self.assertEqual(requests.resume_at, 190)
+        route.throttle(route.primary, None)
+        self.assertEqual(route.resume_at, 190)
+        self.assertEqual(route.pacing[route.primary].interval, 4)
+
+    @patch.dict(os.environ, {
+        "TWITCHTRACKER_PROXY": "http://primary.invalid:8080",
+        "TWITCHTRACKER_PROXY_BACKUP": "http://backup.invalid:8080",
+    })
+    @patch("parser.twitch.twitch_parser.sleep")
+    @patch("parser.twitch.twitch_parser.monotonic", side_effect=[100, 120, 145])
+    def test_transport_failover_respects_provider_cooldown_with_fresh_pacing(self, clock, pause):
+        route = TrackerProxyRoute()
+        route.throttle(route.primary, "45")
+        self.assertTrue(route.switch_to_backup(route.primary, "network failure"))
+        self.assertEqual(route.wait(), route.backup)
+        pause.assert_called_once_with(25)
+        self.assertEqual(route.pacing[route.primary].interval, 2)
+        self.assertEqual(route.pacing[route.backup].interval, 0)
+
+    @patch("parser.twitch.twitch_parser.monotonic")
+    def test_pacing_recovers_gradually_after_successful_window(self, clock):
+        route = TrackerProxyRoute()
+        clock.return_value = 100
+        route.throttle(route.primary, None)
+        clock.return_value = 130
+        route.throttle(route.primary, None)
+        clock.return_value = 190
+        route.wait()
+        self.assertEqual(route.pacing[route.primary].next_request, 194)
+        clock.return_value = 310
+        route.wait()
+        self.assertEqual(route.pacing[route.primary].next_request, 312)
+        clock.return_value = 430
+        route.wait()
+        self.assertEqual(route.pacing[route.primary].next_request, 431)
+        clock.return_value = 550
+        route.wait()
+        route.wait()
+        self.assertEqual(route.pacing[route.primary].next_request, 550)
 
     @patch("parser.twitch.twitch_parser.urlopen")
     def test_reuses_signed_fragment_after_failed_first_attempt(self, open_url):
@@ -537,10 +660,10 @@ class TwitchTests(unittest.TestCase):
             response(profile), HTTPError(url, 429, "rate limited", {}, None), response(weekly_html()),
         ]
         requests = ChannelRequests()
-        with patch.object(requests, "wait"):
+        with patch.object(requests.route, "wait", return_value=""):
             with self.assertRaises(TrackerHTTPError):
                 _fetch_channel_stats("strogo", 9, requests)
-            result = _fetch_channel_stats("strogo", 9, requests, retry=True)
+            result = _fetch_channel_stats("strogo", 9, requests)
         self.assertEqual(result["average_viewers"], 35991)
         self.assertEqual([item.args[0].full_url for item in open_url.call_args_list], [
             "https://twitchtracker.com/strogo", url, url,
@@ -559,10 +682,10 @@ class TwitchTests(unittest.TestCase):
         result = get_russian_twitch_ranking(3)
         self.assertEqual([item["slug"] for item in result], ["first", "second", "third"])
         self.assertEqual(fetch_stats.call_args_list, [
-            call("first", 30, ANY, retry=False),
-            call("second", 30, ANY, retry=False),
-            call("third", 30, ANY, retry=False),
-            call("first", 30, ANY, retry=True),
+            call("first", 30, ANY),
+            call("second", 30, ANY),
+            call("third", 30, ANY),
+            call("first", 30, ANY),
         ])
 
     @patch("parser.twitch.twitch_parser.fetch_page_markdown", return_value=weekly_markdown())
