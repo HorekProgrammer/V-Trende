@@ -23,8 +23,9 @@ import json
 import sys
 from datetime import datetime, timezone
 from time import monotonic, sleep
+from urllib.parse import unquote, urlsplit
 
-from .vk_parser import SESSION_FILE
+from .vk_parser import SESSION_FILE, _settings
 
 PROFILE_DIR = SESSION_FILE.parent / "vk_profile"
 START_URL = "https://vk.ru/audio"
@@ -86,7 +87,27 @@ def _evaluate(page, script):
         return None
 
 
-def login(timeout: float, user_id: int | None = None, log=print) -> dict:
+def _browser_proxy(raw: str) -> dict | None:
+    if not raw:
+        return None
+    try:
+        url = urlsplit(raw)
+        if (url.scheme not in {"http", "https"} or not url.hostname or not url.port
+                or url.path not in ("", "/") or url.query or url.fragment
+                or any(char.isspace() for char in raw)):
+            raise ValueError
+    except ValueError:
+        raise LoginError("Проверьте адрес VK_PROXY.") from None
+    host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+    proxy = {"server": f"{url.scheme}://{host}:{url.port}"}
+    if url.username is not None:
+        proxy["username"] = unquote(url.username)
+    if url.password is not None:
+        proxy["password"] = unquote(url.password)
+    return proxy
+
+
+def login(timeout: float, user_id: int | None = None, log=print, *, headless: bool = False) -> dict:
     try:
         from playwright.sync_api import Error, sync_playwright
     except ImportError:
@@ -94,17 +115,22 @@ def login(timeout: float, user_id: int | None = None, log=print) -> dict:
             "Нужен Playwright: pip install -r requirements.txt и python -m playwright install chromium"
         ) from None
 
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    if headless and not PROFILE_DIR.is_dir():
+        raise LoginError("Профиль Chromium для VK отсутствует.")
+    PROFILE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    proxy = _browser_proxy((_settings().get("VK_PROXY") or "").strip())
     try:
         with sync_playwright() as playwright:
             context = playwright.chromium.launch_persistent_context(
-                str(PROFILE_DIR), headless=False, locale="ru-RU",
+                str(PROFILE_DIR), headless=headless, locale="ru-RU", proxy=proxy,
+                timeout=min(timeout, 30) * 1000,
             )
             try:
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto(START_URL, wait_until="domcontentloaded")
-                log("Войдите в VK в открывшемся окне — после входа оно закроется само.")
                 deadline = monotonic() + timeout
+                page = context.pages[0] if context.pages else context.new_page()
+                page.goto(START_URL, wait_until="domcontentloaded", timeout=min(timeout, 30) * 1000)
+                if not headless:
+                    log("Войдите в VK в открывшемся окне — после входа оно закроется само.")
                 cookies_seen_at = None
                 while monotonic() < deadline:
                     if not context.pages:
@@ -116,18 +142,19 @@ def login(timeout: float, user_id: int | None = None, log=print) -> dict:
                     if {"remixsid", "remixnsid"} <= names:
                         cookies_seen_at = cookies_seen_at or monotonic()
                         detected = user_id or _evaluate(page, _USER_ID_JS)
-                        if not detected and monotonic() - cookies_seen_at > USER_ID_GRACE_SECONDS:
+                        if not detected and not headless and monotonic() - cookies_seen_at > USER_ID_GRACE_SECONDS:
                             detected = _ask_user_id()
                         user_agent = _evaluate(page, "() => navigator.userAgent")
                         if detected and user_agent:
                             return session_from_browser(cookies, user_agent, int(detected))
                     sleep(POLL_SECONDS)
+                if headless:
+                    raise LoginError("Сохранённый профиль VK не восстановил авторизацию. Войдите в VK через браузер.")
                 raise LoginError(f"Вход не выполнен за {int(timeout)} с. Запустите команду снова.")
             finally:
                 context.close()
-    except Error as error:
-        message = str(error).splitlines()[0] if str(error) else type(error).__name__
-        raise LoginError(f"Окно браузера закрыто или не открылось: {message}") from None
+    except Error:
+        raise LoginError("Chromium не запустился или страница VK не загрузилась.") from None
 
 
 def main(argv: list[str] | None = None) -> int:

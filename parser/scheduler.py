@@ -7,11 +7,11 @@ import subprocess
 import sys
 import traceback
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from time import sleep
 
-from parser.common.upload import MOSCOW_TZ
+from parser.common.upload import MOSCOW_TZ, week_start
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOG_DIR = PROJECT_ROOT / "data" / "logs"
@@ -45,8 +45,16 @@ def _virtual_display():
 def _execute(action: str) -> int:
     if action == "prepare":
         from parser.run_all import main
+        from parser.telegram_status import announce
 
-        return main(["--save", "--next-week", "--defer-publish"])
+        announce(week_start() + timedelta(weeks=1), LOG_DIR)
+        return main(["--save", "--next-week", "--defer-publish", "--parallel-wordstat"])
+
+    if action == "preflight":
+        from parser.healthcheck import main
+        from parser.telegram_status import send_health
+
+        return main(["--series", "25"], report=send_health)
 
     from parser.publish_rankings import main
 
@@ -55,7 +63,7 @@ def _execute(action: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     cli = argparse.ArgumentParser(description="Плановые задания «В Чарте»")
-    cli.add_argument("action", choices=("prepare", "publish"))
+    cli.add_argument("action", choices=("prepare", "publish", "preflight"))
     args = cli.parse_args(argv)
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)

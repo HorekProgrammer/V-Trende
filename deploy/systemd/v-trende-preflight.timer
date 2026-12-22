@@ -1,0 +1,10 @@
+[Unit]
+Description=Check V-Trende sources every Sunday at 09:00 MSK
+
+[Timer]
+OnCalendar=Sun *-*-* 09:00:00 Europe/Moscow
+AccuracySec=1s
+Unit=v-trende-preflight.service
+
+[Install]
+WantedBy=timers.target

@@ -18,6 +18,7 @@
 
 import argparse
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
 from database.db import DatabaseConfigError, connect
@@ -48,14 +49,16 @@ def missing_chart_keys(keys: list[str], week: date | None = None) -> tuple[list[
     return [key for key in keys if key not in skipped], skipped
 
 
-def run_wordstat(week: date | None = None, *, publish: bool = True) -> int:
+def run_wordstat(week: date | None = None, *, publish: bool = True, categories=None, label=None) -> int:
     from parser import wordstat_batch
     args = ["--save"]
     if week is not None:
         args.extend(["--week", week.isoformat()])
     if not publish:
         args.append("--defer-publish")
-    return wordstat_batch.main(args)
+    if categories:
+        args.extend(["--categories", *categories])
+    return wordstat_batch.main(args, progress_label=label) if label else wordstat_batch.main(args)
 
 
 def run_whatstat(week: date | None = None) -> int:
@@ -125,6 +128,24 @@ def run_chart(key: str, save: bool, week: date | None = None) -> tuple[bool, str
         return False, f"сохранение не удалось: {error}"
 
 
+def log_chart(key, save, week):
+    print(f"[{key}] запуск…", file=sys.stderr, flush=True)
+    ok, message = run_chart(key, save, week)
+    print(f"[{key}] {'OK' if ok else 'ОШИБКА'}: {message}", file=sys.stderr, flush=True)
+    return ok
+
+
+def collect_wordstat_stage(week, label, categories):
+    print(f"[{label}] запуск…", file=sys.stderr, flush=True)
+    try:
+        ok = run_wordstat(week, publish=False, categories=categories, label=label) == 0
+    except Exception as error:
+        print(f"[{label}] ОШИБКА: {error}", file=sys.stderr, flush=True)
+        return False
+    print(f"[{label}] {'OK' if ok else 'ОШИБКА'}", file=sys.stderr, flush=True)
+    return ok
+
+
 def main(argv: list[str] | None = None) -> int:
     cli = argparse.ArgumentParser(description="Собрать все чарты за неделю")
     cli.add_argument("--save", action="store_true", help="Сохранить результаты")
@@ -141,6 +162,8 @@ def main(argv: list[str] | None = None) -> int:
                             help="Сохранить данные как замер следующего понедельника")
     cli.add_argument("--defer-publish", action="store_true",
                      help="Собрать Wordstat, но не обновлять рейтинг до отдельной публикации")
+    cli.add_argument("--parallel-wordstat", action="store_true",
+                     help="Собирать Wordstat параллельно с Twitch, публиковать отдельно")
     args = cli.parse_args(argv)
 
     target_week = week_start() + timedelta(weeks=1) if args.next_week else (args.week or week_start())
@@ -148,6 +171,13 @@ def main(argv: list[str] | None = None) -> int:
         cli.error("--week должен быть понедельником")
     if args.defer_publish and not args.save:
         cli.error("--defer-publish используется только вместе с --save")
+    if args.parallel_wordstat and (not args.defer_publish or args.skip_wordstat or args.only):
+        cli.error("--parallel-wordstat требует полного сбора с --save и --defer-publish")
+    if args.parallel_wordstat:
+        from parser.common.upload import _settings
+
+        if not (_settings().get("BACKEND_URL") or "").strip():
+            cli.error("--parallel-wordstat требует BACKEND_URL для сохранения отдельных партий")
 
     keys = args.only or list(CHARTS)
     skipped = []
@@ -163,25 +193,37 @@ def main(argv: list[str] | None = None) -> int:
         if skipped:
             print(f"Уже собрано, пропущено: {', '.join(skipped)}", file=sys.stderr)
     failed = []
+    wordstat_failed = False
+    twitch_pending = args.parallel_wordstat and "twitch" in keys
+    if twitch_pending:
+        keys.remove("twitch")
     for key in keys:
-        print(f"[{key}] запуск…", file=sys.stderr, flush=True)
-        ok, message = run_chart(key, args.save, target_week)
-        print(f"[{key}] {'OK' if ok else 'ОШИБКА'}: {message}", file=sys.stderr, flush=True)
-        if not ok:
+        if not log_chart(key, args.save, target_week):
             failed.append(key)
+
+    if args.parallel_wordstat:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            content = executor.submit(collect_wordstat_stage, target_week, "wordstat_content",
+                                      ("music", "movies", "games"))
+            if twitch_pending:
+                keys.append("twitch")
+                if not log_chart("twitch", True, target_week):
+                    failed.append("twitch")
+            wordstat_failed = not content.result()
+        if "twitch" not in failed and not wordstat_failed:
+            wordstat_failed = not collect_wordstat_stage(target_week, "wordstat_streamers", ("streamers",))
 
     print(f"\nИтого: собрано {len(keys) - len(failed)} из {len(keys)}, пропущено {len(skipped)}.", file=sys.stderr)
     if failed:
         print(f"С ошибкой: {', '.join(failed)}", file=sys.stderr)
 
     whatstat_failed = False
-    wordstat_failed = False
     genres_failed = False
     if args.save and not args.skip_wordstat:
         print("\n[whatstat] запуск…", file=sys.stderr, flush=True)
         whatstat_failed = run_whatstat(target_week) != 0
         print(f"[whatstat] {'ОШИБКА' if whatstat_failed else 'OK'}", file=sys.stderr, flush=True)
-        if not whatstat_failed:
+        if not whatstat_failed and not args.parallel_wordstat:
             print("\n[wordstat] запуск…", file=sys.stderr, flush=True)
             wordstat_failed = run_wordstat(target_week, publish=not args.defer_publish) != 0
             print(f"[wordstat] {'ОШИБКА' if wordstat_failed else 'OK'}", file=sys.stderr, flush=True)

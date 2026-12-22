@@ -49,6 +49,22 @@ class SessionFileTests(unittest.TestCase):
         _, request = self.run_chart({"VK_REMIXSID": "env-sid"})
         self.assertEqual(request.get_header("Cookie"), "remixsid=env-sid; remixnsid=browser-nsid")
 
+    def test_browser_refresh_uses_fresh_session_for_chart(self):
+        with patch.object(vk_login, "login", return_value=SESSION) as login:
+            result, request = self.run_chart({
+                "VK_REFRESH_BROWSER_SESSION": "1", "VK_REMIXSID": "stale-sid",
+            })
+        self.assertEqual(len(result), 3)
+        self.assertEqual(request.get_header("Cookie"), "remixsid=browser-sid; remixnsid=browser-nsid")
+        login.assert_called_once_with(30, headless=True)
+        self.assertFalse(self.file.exists())
+
+    def test_browser_refresh_falls_back_to_configured_session(self):
+        with patch.object(vk_login, "login", side_effect=vk_login.LoginError("Требуется вход")):
+            result, request = self.run_chart({**SESSION, "VK_REFRESH_BROWSER_SESSION": "1"})
+        self.assertEqual(len(result), 3)
+        self.assertEqual(request.get_header("Cookie"), "remixsid=browser-sid; remixnsid=browser-nsid")
+
     def test_without_session_and_env_hint_to_login(self):
         with patch("parser.vk.vk_parser._settings", return_value={}), \
                 patch("parser.vk.vk_parser.urlopen") as opened:

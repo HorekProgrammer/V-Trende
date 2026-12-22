@@ -1,0 +1,11 @@
+[Unit]
+Description=Check V-Trende parsers and send the Telegram report
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/v-trende
+ExecStart=/usr/bin/flock -w 60 /run/lock/v-trende-scheduler.lock /usr/bin/docker compose --env-file deploy/.env --profile scheduler -f deploy/docker-compose.yml run --rm --no-TTY --no-deps parser python -m parser.scheduler preflight
+TimeoutStartSec=45min
