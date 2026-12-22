@@ -61,6 +61,7 @@ def test_callback_edits_original_message_and_keeps_button(tmp_path):
 
 def test_health_report_formats_counts_and_omits_raw_error():
     bot = Mock(chat_id=42)
+    bot.call.return_value = {"message_id": 123}
     with patch.object(telegram_status.Telegram, "configured", return_value=bot):
         telegram_status.send_health([
             ("vk", True, "structure OK", ""),

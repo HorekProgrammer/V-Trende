@@ -100,7 +100,9 @@ def send_health(results):
         lines.append(f"{status} {_name(key)}{suffix}{reason}")
     try:
         if bot := Telegram.configured():
-            bot.call("sendMessage", chat_id=bot.chat_id, text="\n".join(lines))
+            message = bot.call("sendMessage", chat_id=bot.chat_id, text="\n".join(lines))
+            print(f"Telegram: отчёт отправлен (message_id {int(message['message_id'])}).",
+                  file=sys.stderr, flush=True)
     except TelegramError as error:
         print(f"Telegram: {error}", file=sys.stderr, flush=True)
 
