@@ -1,7 +1,7 @@
 const withWeek = (path, week) =>
   week ? `${path}${path.includes('?') ? '&' : '?'}week=${encodeURIComponent(week)}` : path;
 
-export const weeksPath = () => '/weeks';
+export const weeksPath = (category) => category ? `/weeks?category=${encodeURIComponent(category)}` : '/weeks';
 
 export const feedPath = (week) => withWeek('/feed', week);
 

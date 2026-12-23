@@ -174,7 +174,7 @@ def web_home(conn: Db):
 def web_category(category: str, conn: Db, week: list[str] = Query(default=[])):
     if category not in repository.CATEGORY_LABELS:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Категория не найдена.")
-    weeks = repository.weeks(conn)
+    weeks = repository.weeks(conn, category)
     if week and (len(week) != 1 or week[0] not in weeks):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Неделя не найдена.")
     selected_week = date.fromisoformat(week[0]) if week else None
@@ -224,9 +224,13 @@ def require_week(conn, week: date | None) -> None:
 
 
 @app.get("/api/v1/weeks")
-def get_weeks(conn: Db):
+def get_weeks(conn: Db, category: str | None = Query(None)):
     """Доступные недели, от новой к старой: для переключателя на сайте."""
-    return repository.weeks(conn)
+    if category is None:
+        return repository.weeks(conn)
+    if category not in repository.CATEGORY_LABELS:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Категория не найдена.")
+    return repository.weeks(conn, category)
 
 
 @app.get("/api/v1/categories")

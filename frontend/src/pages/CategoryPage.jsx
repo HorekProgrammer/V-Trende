@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate } from 'react-router-dom';
 import TrendCard from '../components/trends/TrendCard';
 import CategoryHero from '../components/category/CategoryHero';
 import FiltersPanel from '../components/category/FiltersPanel';
@@ -23,7 +23,7 @@ function CategoryView({ category }) {
   const [sort, setSort] = useState('popular');
   const [selectedGenres, setSelectedGenres] = useState([]);
   const [week] = useWeek();
-  const { data: weeks } = useApi(weeksPath(), publishedWeeksKey, { revalidateInitial: false });
+  const { data: weeks } = useApi(weeksPath(category.id), publishedWeeksKey(category.id), { revalidateInitial: false });
   const categoryPath = `/category/${category.id}`;
   const archivePath = (value) => value && value !== weeks?.[0]
     ? `${categoryPath}?week=${value}`
@@ -119,6 +119,23 @@ function CategoryView({ category }) {
             </DataState>
           </div>
         </div>
+        {weeks?.length > 0 && (
+          <nav className="category-archive" aria-label="Архив по неделям">
+            <h2 className="faq-title">Архив по неделям</h2>
+            <ul>
+              {weeks.map((published) => {
+                const path = archivePath(published);
+                return (
+                  <li key={published}>
+                    <Link to={path} aria-current={path === canonicalPath ? 'page' : undefined}>
+                      {formatWeek(published, true)}
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          </nav>
+        )}
         <FAQ />
       </div>
     </div>

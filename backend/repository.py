@@ -40,11 +40,13 @@ def _row(cursor) -> dict | None:
     return dict(zip(columns, value)) if value is not None else None
 
 
-def weeks(conn) -> list[str]:
+def weeks(conn, category: str | None = None) -> list[str]:
     """Недели, за которые опубликован рейтинг, от новой к старой."""
-    rows = conn.execute(
-        "SELECT DISTINCT week_start FROM mv_category_rank ORDER BY week_start DESC"
-    ).fetchall()
+    query = "SELECT DISTINCT week_start FROM mv_category_rank"
+    if category is None:
+        rows = conn.execute(query + " ORDER BY week_start DESC").fetchall()
+    else:
+        rows = conn.execute(query + " WHERE category = %s ORDER BY week_start DESC", (category,)).fetchall()
     return [row[0].isoformat() for row in rows]
 
 

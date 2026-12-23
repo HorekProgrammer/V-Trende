@@ -1,5 +1,5 @@
 export const homeFeedKey = 'homeFeed';
-export const publishedWeeksKey = 'publishedWeeks';
+export const publishedWeeksKey = (category) => `publishedWeeks:${category}`;
 
 export const categoryDataKey = (category, sort, week) =>
   sort === 'popular' ? `category:${category}${week ? `:${week}` : ''}` : null;
