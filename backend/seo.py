@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from xml.etree import ElementTree
@@ -50,8 +50,8 @@ FRONTEND_DIST_DIR = Path(
 )
 
 
-def sitemap_xml(trend_ids: list[int]) -> bytes:
-    """Build a sitemap from stable routes and published trend identifiers."""
+def sitemap_xml(trend_ids: list[int], lastmods: dict[str, datetime] | None = None) -> bytes:
+    """Build a sitemap with dates for recorded content changes."""
     ElementTree.register_namespace("", SITEMAP_NAMESPACE)
     root = ElementTree.Element(f"{{{SITEMAP_NAMESPACE}}}urlset")
     paths = [*PUBLIC_PATHS, *(f"/trend/{trend_id}" for trend_id in trend_ids)]
@@ -59,6 +59,9 @@ def sitemap_xml(trend_ids: list[int]) -> bytes:
         url = ElementTree.SubElement(root, f"{{{SITEMAP_NAMESPACE}}}url")
         location = ElementTree.SubElement(url, f"{{{SITEMAP_NAMESPACE}}}loc")
         location.text = f"{SITE_URL}{path}"
+        if lastmods and path in lastmods:
+            lastmod = ElementTree.SubElement(url, f"{{{SITEMAP_NAMESPACE}}}lastmod")
+            lastmod.text = lastmods[path].astimezone(timezone.utc).isoformat(timespec="seconds")
     return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
