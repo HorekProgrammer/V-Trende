@@ -217,6 +217,36 @@ class SeoDocumentTests(unittest.TestCase):
         )
         self.assertIn('content="https://vcharte.com/media/covers/example.jpg"', rendered)
 
+    def test_trend_facts_use_selected_week_and_preserve_missing_values(self):
+        item = {
+            **FEED["global"][0], "sphere": "streamers", "categoryLabel": "Стримеры",
+            "weekStart": "2026-11-23", "rank": 4, "prevRank": 7, "peak": 4, "weeks": 2,
+            "score": 62.25, "genres": ["Игры", "<Разговоры>"],
+            "history": [{"weekStart": "2026-11-16", "rank": 7},
+                        {"weekStart": "2026-11-23", "rank": 4},
+                        {"weekStart": "2026-11-30", "rank": None}],
+            "scoreBreakdown": {
+                "components": [{"label": "Средние зрители", "position": 11, "value": 82.4}],
+                "auxiliary": {"label": "Wordstat", "position": 42, "value": 0.0},
+            },
+        }
+        rendered = trend_html(INDEX_HTML, item)
+        self.assertIn("Показатели за 23–29 ноября 2026", rendered)
+        self.assertIn("Сейчас вне чарта", rendered)
+        self.assertIn('Дебют</dt><dd><time datetime="2026-11-16">16/11/26</time>, место #7', rendered)
+        self.assertIn("Изменение позиции за неделю</dt><dd>+3 (с #7 до #4)", rendered)
+        self.assertIn("Итоговый рейтинг</dt><dd>62.3", rendered)
+        self.assertIn("Средние зрители</dt><dd>Позиция: #11 → 82.40 балла", rendered)
+        self.assertIn("Wordstat</dt><dd>Позиция: #42 → 0.00 балла", rendered)
+        self.assertIn("Жанры: Игры, &lt;Разговоры&gt;", rendered)
+        self.assertEqual(initial_data(rendered), {"trend:7": item})
+
+        older = trend_html(INDEX_HTML, {**item, "weekStart": "2026-11-16", "rank": 7,
+                                      "prevRank": None, "score": None, "scoreBreakdown": None})
+        self.assertNotIn("Изменение позиции за неделю", older)
+        self.assertNotIn("Итоговый рейтинг", older)
+        self.assertNotIn("Разбивка рейтинга по источникам", older)
+
     @patch("backend.app.load_frontend_index", return_value=INDEX_HTML)
     @patch("backend.app.repository.weeks", return_value=PUBLISHED_WEEKS)
     @patch("backend.app.repository.category_trends", return_value={"weekStart": "2026-11-16", "items": []})

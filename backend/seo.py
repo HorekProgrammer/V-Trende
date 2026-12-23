@@ -6,6 +6,7 @@ import html
 import json
 import os
 from datetime import date, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -219,6 +220,58 @@ def _rank_context(item: dict) -> tuple[str | None, bool]:
     return f"{label} за {_week_label(selected)}", outside
 
 
+def _score_text(value: float, places: int) -> str:
+    # Match the React card's Number.toFixed rounding for the same JSON number.
+    step = Decimal(1).scaleb(-places)
+    return str(Decimal.from_float(float(value)).quantize(step, rounding=ROUND_HALF_UP))
+
+
+def _trend_week_facts(item: dict) -> str:
+    selected = item.get("weekStart")
+    rank = item.get("rank")
+    prev_rank = item.get("prevRank")
+    facts = []
+    debut = next(
+        (point for point in (item.get("history") or [])
+         if point.get("rank") is not None and (not selected or point["weekStart"] <= selected)),
+        None,
+    )
+    if debut:
+        week = date.fromisoformat(debut["weekStart"])
+        facts.append(
+            f'<dt>Дебют</dt><dd><time datetime="{week.isoformat()}">{week:%d/%m/%y}</time>, '
+            f'место #{html.escape(str(debut["rank"]))}</dd>'
+        )
+    if rank is not None and prev_rank is not None:
+        delta = prev_rank - rank
+        movement = f"{delta:+d} (с #{prev_rank} до #{rank})" if delta else f"Без изменений (#{rank})"
+        facts.append(f"<dt>Изменение позиции за неделю</dt><dd>{movement}</dd>")
+    elif rank is not None and item.get("isBack"):
+        facts.append("<dt>Изменение позиции за неделю</dt><dd>Возвращение в чарт</dd>")
+
+    if item.get("score") is not None:
+        facts.append(f'<dt>Итоговый рейтинг</dt><dd>{_score_text(item["score"], 1)}</dd>')
+    return "".join(facts)
+
+
+def _trend_score_breakdown(item: dict) -> str:
+    breakdown = item.get("scoreBreakdown") or {}
+    rows = list(breakdown.get("components") or [])
+    auxiliary = breakdown.get("auxiliary")
+    if auxiliary and (auxiliary.get("position") is not None or auxiliary.get("value")):
+        rows.append(auxiliary)
+    if item.get("score") is None or not rows:
+        return ""
+    details = []
+    for row in rows:
+        label = html.escape(row["label"])
+        value = _score_text(row["value"], 2)
+        position = row.get("position")
+        position_text = f"Позиция: #{position} → " if position is not None else ""
+        details.append(f"<dt>{label}</dt><dd>{position_text}{value} балла</dd>")
+    return f'<section><h2>Разбивка рейтинга по источникам</h2><dl>{"".join(details)}</dl></section>'
+
+
 def trend_prerender(item: dict) -> str:
     title = html.escape(str(item.get("title", "")))
     subtitle = html.escape(str(item.get("subtitle", "")))
@@ -231,6 +284,11 @@ def trend_prerender(item: dict) -> str:
     status = "<p>Сейчас вне чарта</p>" if outside else ""
     peak = "—" if raw_peak is None else f"#{html.escape(str(raw_peak))}"
     weeks = html.escape(str(item.get("weeks", "—")))
+    selected = item.get("weekStart")
+    period = f"<p>Показатели за {_week_label(selected)}</p>" if selected else ""
+    genres = item.get("genres") or [item.get("genre")]
+    genre_text = ", ".join(html.escape(genre) for genre in genres if genre)
+    characteristics = f"<p>Жанры: {genre_text}</p>" if genre_text else ""
     history_rows = []
     for point in item.get("history", []):
         week = html.escape(str(point.get("weekStart", "")))
@@ -249,11 +307,13 @@ def trend_prerender(item: dict) -> str:
         '<div class="seo-prerender"><header><a href="/">В ЧАРТЕ</a></header><main>'
         f'<p><a href="/category/{category_id}">{category}</a></p>'
         f"<h1>{title}</h1><p>{subtitle}</p>"
-        f'{status}<dl class="seo-trend-stats">'
+        f'{characteristics}{status}{period}<dl class="seo-trend-stats">'
         f"<dt>{label or 'Текущая позиция'}</dt><dd>{rank}</dd>"
         f"<dt>Лучшее место</dt><dd>{peak}</dd>"
         f"<dt>Недель в рейтинге</dt><dd>{weeks}</dd>"
+        f"{_trend_week_facts(item)}"
         "</dl>"
+        f"{_trend_score_breakdown(item)}"
         f"{history}"
         f'<p><a href="/category/{category_id}">Вернуться в рейтинг «{category}»</a></p>'
         "</main></div>"
