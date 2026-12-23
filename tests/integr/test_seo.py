@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 import json
+import re
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -68,6 +69,43 @@ class SeoDocumentTests(unittest.TestCase):
         self.assertIn("Allow: /", content)
         self.assertIn("Disallow: /api/", content)
         self.assertIn(f"Sitemap: {SITE_URL}/sitemap.xml", content)
+        rules = [
+            (kind == "Allow", path)
+            for kind, path in (line.split(": ", 1) for line in content.splitlines() if ": " in line)
+            if kind in {"Allow", "Disallow"}
+        ]
+        for path, expected in {
+            "/trend/8634": True,
+            "/api/v1/trends/8634": True,
+            "/api/v1/trends/8599?week=2026-12-14": True,
+            "/api/v1/weeks?category=music": True,
+            "/api/v1/feed": True,
+            "/api/v1/feed?week=2026-12-14": True,
+            "/api/v1/categories/games/trends?sort=popular&limit=100": True,
+            "/api/v1/categories/movies/trends": True,
+            "/api/v1/internal/publish-rankings": False,
+            "/api/v1/auth/me": False,
+            "/api/v1/admin": False,
+            "/api/v1/weeks-private": False,
+        }.items():
+            with self.subTest(path=path):
+                matches = [
+                    (len(rule), allow) for allow, rule in rules
+                    if re.match(re.escape(rule.removesuffix("$")).replace(r"\*", ".*")
+                                + ("$" if rule.endswith("$") else ""), path)
+                ]
+                self.assertEqual(max(matches)[1], expected)
+
+    @patch("backend.app.repository.trend", return_value={"key": "8634"})
+    def test_api_responses_have_noindex(self, trend):
+        client = TestClient(app)
+        response = client.get("/api/v1/trends/8634")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Robots-Tag"], "noindex")
+        trend.return_value = None
+        response = client.get("/api/v1/trends/999999")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.headers["X-Robots-Tag"], "noindex")
 
     def test_sitemap_contains_only_public_absolute_urls(self):
         root = ElementTree.fromstring(sitemap_xml([7, 42]))
@@ -103,6 +141,7 @@ class SeoDocumentTests(unittest.TestCase):
         response = TestClient(app).get("/sitemap.xml")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-type"], "application/xml")
+        self.assertNotIn("X-Robots-Tag", response.headers)
         ns = {"s": SITEMAP_NAMESPACE}
         actual = {
             url.findtext("s:loc", namespaces=ns): url.findtext("s:lastmod", namespaces=ns)
@@ -143,6 +182,7 @@ class SeoDocumentTests(unittest.TestCase):
         response = TestClient(app).get("/web/home")
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.headers["content-type"].startswith("text/html"))
+        self.assertNotIn("X-Robots-Tag", response.headers)
         self.assertIn("Настоящий лидер", response.text)
         self.assertIn("<h1>", response.text)
         self.assertIn('<a class="seo-ranking-link" href="/trend/7">', response.text)

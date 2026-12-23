@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { apiGet } from './client';
-import { apiFailureResult, initialApiResult } from './initialData';
+import { initialApiResult } from './initialData';
 
 
 export function useApi(path, initialKey = null, { revalidateInitial = true } = {})
@@ -22,13 +22,17 @@ export function useApi(path, initialKey = null, { revalidateInitial = true } = {
       })
       .catch((error) => {
         if (controller.signal.aborted || error.name === 'AbortError') return;
-        setResult((current) => apiFailureResult(current.path === path ? current : initial, path, error));
+        setResult((current) => {
+          if (current.path === path && current.data !== null) return current;
+          if (hasInitial) return initial;
+          return { path, data: null, error };
+        });
       });
 
     return () => controller.abort();
   }, [path, initial, hasInitial, revalidateInitial]);
 
-  const visible = result.path !== path && hasInitial ? initial : result;
+  const visible = hasInitial && (result.path !== path || result.data === null) ? initial : result;
   const ready = visible.path === path;
   return {
     data: visible.data,
