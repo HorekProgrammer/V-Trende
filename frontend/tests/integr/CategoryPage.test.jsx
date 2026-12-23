@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import CategoryPage from '../../src/pages/CategoryPage';
@@ -91,7 +91,7 @@ describe('Интеграционный тест: Страница категор
 
   it('открывает архив из SSR и листает только опубликованные недели', async () => {
     window.__VCHARTE_INITIAL_DATA__ = {
-      publishedWeeks: ['2026-11-30', '2026-11-16', '2026-11-09'],
+      'publishedWeeks:games': ['2026-11-30', '2026-11-16', '2026-11-09'],
       'category:games:2026-11-16': {
         weekStart: '2026-11-16',
         items: [{ key: '17', title: 'Игра из архива' }],
@@ -118,7 +118,12 @@ describe('Интеграционный тест: Страница категор
       .toHaveAttribute('href', '/category/games');
     const older = screen.getByRole('link', { name: 'Предыдущая неделя' });
     expect(older).toHaveAttribute('href', '/category/games?week=2026-11-09');
-    await userEvent.click(older);
+    const archive = within(screen.getByRole('navigation', { name: 'Архив по неделям' }));
+    expect(archive.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual([
+      '/category/games', '/category/games?week=2026-11-16', '/category/games?week=2026-11-09',
+    ]);
+    expect(archive.getAllByRole('link')[1]).toHaveAttribute('aria-current', 'page');
+    await userEvent.click(archive.getAllByRole('link')[2]);
     expect(await screen.findByText('Другая неделя')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Предыдущая неделя' })).toBeDisabled();
     expect(document.querySelector('link[rel="canonical"]').href)

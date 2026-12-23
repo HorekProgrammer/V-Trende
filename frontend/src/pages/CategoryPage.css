@@ -28,6 +28,27 @@
   gap: 10px;
 }
 
+.category-archive {
+  margin-top: 40px;
+}
+
+.category-archive ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  list-style: none;
+  padding: 0;
+}
+
+.category-archive a {
+  color: var(--text-dim);
+  text-decoration: underline;
+}
+
+.category-archive a[aria-current="page"] {
+  font-weight: 700;
+}
+
 @media (max-width: 900px) 
 {
   .category-content 
