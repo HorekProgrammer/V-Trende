@@ -33,5 +33,9 @@ export async function apiGet(path, signal)
 {
   const res = await fetch(`${BASE}${path}`, { signal });
   if (!res.ok) throw await toApiError(res);
-  return res.json();
+  const data = await res.json();
+  if (data === null || typeof data !== 'object') {
+    throw new ApiError(res.status, 'Некорректный ответ API.');
+  }
+  return data;
 }

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { Link, MemoryRouter, Routes, Route } from 'react-router-dom';
 import DetailPage from '../../src/pages/DetailPage'; 
 
@@ -23,20 +23,41 @@ describe('Интеграционный тест: Страница детальн
       json: async () => ({ ...trend, key: '456', title: 'Второй тренд' }),
     });
 
-    render(
-      <MemoryRouter initialEntries={['/trend/123']}>
-        <Link to="/trend/456">Открыть второй</Link>
-        <Routes>
-          <Route path="/trend/:id" element={<DetailPage />} />
-        </Routes>
-      </MemoryRouter>
-    );
-    expect(screen.getByRole('heading', { name: 'Первый тренд' })).toBeInTheDocument();
-    await vi.waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      render(
+        <MemoryRouter initialEntries={['/trend/123']}>
+          <Link to="/trend/456">Открыть второй</Link>
+          <Routes>
+            <Route path="/trend/:id" element={<DetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      );
+    });
     expect(screen.getByRole('heading', { name: 'Первый тренд' })).toBeInTheDocument();
     fireEvent.click(screen.getByText('Открыть второй'));
     expect(await screen.findByRole('heading', { name: 'Второй тренд' })).toBeInTheDocument();
     expect(global.fetch.mock.calls.map(([url]) => url)).toEqual(['/api/v1/trends/123', '/api/v1/trends/456']);
+  });
+
+  it.each([
+    { ok: false, status: 404 },
+    { ok: true, status: 200, json: async () => null },
+  ])('сохраняет данные выбранной недели после ответа API %j', async (response) => {
+    const trend = { key: '123', title: 'Архивный тренд', sphere: 'music', rank: 7, history: [] };
+    window.__VCHARTE_INITIAL_DATA__ = { 'trend:123:2026-11-16': trend };
+    global.fetch.mockResolvedValueOnce(response);
+
+    await act(async () => {
+      render(
+        <MemoryRouter initialEntries={['/trend/123?week=2026-11-16']}>
+          <Routes><Route path="/trend/:id" element={<DetailPage />} /></Routes>
+        </MemoryRouter>
+      );
+    });
+
+    expect(global.fetch).toHaveBeenCalledWith('/api/v1/trends/123?week=2026-11-16', expect.anything());
+    expect(screen.getByRole('heading', { name: 'Архивный тренд' })).toBeInTheDocument();
+    expect(screen.queryByText('Тренд не найден')).not.toBeInTheDocument();
   });
 
   it('должен загружать данные тренда по ID и отображать заголовок', async () => {
