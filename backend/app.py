@@ -158,7 +158,7 @@ def health():
 
 @app.get("/sitemap.xml", include_in_schema=False)
 def sitemap(conn: Db):
-    content = sitemap_xml(repository.sitemap_trend_ids(conn))
+    content = sitemap_xml(*repository.sitemap_entries(conn))
     return Response(content=content, media_type="application/xml")
 
 

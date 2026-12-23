@@ -40,7 +40,7 @@ class MigrationFilesTests(unittest.TestCase):
         migrations = discover()
         self.assertEqual(
             [m.version for m in migrations],
-            ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013", "014", "015", "016", "017", "018", "019", "020", "021", "022", "023", "026"],
+            ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013", "014", "015", "016", "017", "018", "019", "020", "021", "022", "023", "026", "027"],
         )
         self.assertTrue(all(m.sql.strip() for m in migrations))
 
@@ -271,6 +271,7 @@ class WordstatBatchTests(unittest.TestCase):
         for backend, sizes in (("http://backend", [10, 3]), ("", [10, 13])):
             with self.subTest(backend=backend), patch.object(wordstat_batch, "connect"), \
                     patch.object(wordstat_batch, "pending_trends", return_value=trends), \
+                    patch.object(wordstat_batch, "use_browser", return_value=False), \
                     patch.object(wordstat_batch, "WordstatSession") as session, \
                     patch.object(wordstat_batch, "get_wordstat_count") as fetch, \
                     patch.object(wordstat_batch, "sleep"), \

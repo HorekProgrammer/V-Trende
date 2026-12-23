@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import json
 import unittest
 from pathlib import Path
@@ -92,13 +92,31 @@ class SeoDocumentTests(unittest.TestCase):
         )
         self.assertNotIn(b"lastmod", sitemap_xml([7]))
 
-    @patch("backend.app.repository.sitemap_trend_ids", return_value=[11, 12])
-    def test_sitemap_endpoint_has_xml_content_type(self, trend_ids):
+    @patch("backend.app.repository.sitemap_entries")
+    def test_sitemap_endpoint_serializes_only_known_dates(self, entries):
+        publication = datetime(2026, 12, 21, 0, 0, tzinfo=timezone(timedelta(hours=3)))
+        entries.return_value = ([11, 12], {
+            "/": publication,
+            "/category/music": publication,
+            "/trend/11": publication,
+        })
         response = TestClient(app).get("/sitemap.xml")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-type"], "application/xml")
-        self.assertIn("https://vcharte.com/trend/11", response.text)
-        trend_ids.assert_called_once()
+        ns = {"s": SITEMAP_NAMESPACE}
+        actual = {
+            url.findtext("s:loc", namespaces=ns): url.findtext("s:lastmod", namespaces=ns)
+            for url in ElementTree.fromstring(response.content).findall("s:url", ns)
+        }
+        self.assertEqual(set(actual), {
+            *(f"{SITE_URL}{path}" for path in PUBLIC_PATHS),
+            f"{SITE_URL}/trend/11", f"{SITE_URL}/trend/12",
+        })
+        self.assertEqual(
+            {path: value for path, value in actual.items() if value is not None},
+            {f"{SITE_URL}{path}": "2026-12-20T21:00:00+00:00" for path in entries.return_value[1]},
+        )
+        entries.assert_called_once()
 
     def test_home_prerender_contains_real_ranking_and_safe_initial_data(self):
         rendered = spa_html(INDEX_HTML, FEED)

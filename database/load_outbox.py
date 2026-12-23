@@ -440,9 +440,10 @@ def refresh_rankings(conn) -> None:
     """Пересчитывает материализованный рейтинг после загрузки чартов.
 
     CONCURRENTLY: сайт продолжает читать старую версию, пока строится новая.
-    Нельзя вызывать внутри транзакции.
     """
-    conn.execute("REFRESH MATERIALIZED VIEW CONCURRENTLY mv_category_rank")
+    with conn.transaction():
+        conn.execute("REFRESH MATERIALIZED VIEW CONCURRENTLY mv_category_rank")
+        conn.execute("SELECT record_sitemap_rank_publication()")
 
 
 def load_file(conn, path: Path) -> str:
