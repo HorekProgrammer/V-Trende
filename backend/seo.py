@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from xml.etree import ElementTree
@@ -50,8 +50,8 @@ FRONTEND_DIST_DIR = Path(
 )
 
 
-def sitemap_xml(trend_ids: list[int]) -> bytes:
-    """Build a sitemap from stable routes and published trend identifiers."""
+def sitemap_xml(trend_ids: list[int], lastmods: dict[str, datetime] | None = None) -> bytes:
+    """Build a sitemap with dates for recorded content changes."""
     ElementTree.register_namespace("", SITEMAP_NAMESPACE)
     root = ElementTree.Element(f"{{{SITEMAP_NAMESPACE}}}urlset")
     paths = [*PUBLIC_PATHS, *(f"/trend/{trend_id}" for trend_id in trend_ids)]
@@ -59,6 +59,9 @@ def sitemap_xml(trend_ids: list[int]) -> bytes:
         url = ElementTree.SubElement(root, f"{{{SITEMAP_NAMESPACE}}}url")
         location = ElementTree.SubElement(url, f"{{{SITEMAP_NAMESPACE}}}loc")
         location.text = f"{SITE_URL}{path}"
+        if lastmods and path in lastmods:
+            lastmod = ElementTree.SubElement(url, f"{{{SITEMAP_NAMESPACE}}}lastmod")
+            lastmod.text = lastmods[path].astimezone(timezone.utc).isoformat(timespec="seconds")
     return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
@@ -175,6 +178,7 @@ def home_prerender(feed: dict) -> str:
 
 def category_prerender(
     category: str, label: str, ranking: dict, week_links: list[tuple[str, str]],
+    archive_links: list[tuple[str, str]], canonical_path: str,
 ) -> str:
     week = html.escape(str(ranking.get("weekStart") or ""))
     items = ranking.get("items", [])
@@ -184,6 +188,14 @@ def category_prerender(
     )
     if navigation:
         navigation = f'<nav aria-label="Недели рейтинга">{navigation}</nav>'
+    archive_items = []
+    for path, text in archive_links:
+        active = ' aria-current="page"' if path == canonical_path else ""
+        archive_items.append(f'<li><a href="{html.escape(path, quote=True)}"{active}>{text}</a></li>')
+    archive = (
+        f'<nav aria-label="Архив по неделям"><h2>Архив по неделям</h2><ul>{"".join(archive_items)}</ul></nav>'
+        if archive_items else ""
+    )
     return (
         '<div class="seo-prerender">'
         '<header><a href="/">В ЧАРТЕ</a></header>'
@@ -192,6 +204,7 @@ def category_prerender(
         f'<p>Рейтинг за неделю <time datetime="{week}">{week}</time>.</p>'
         f'{navigation}'
         f'{_ranking(items, f"Рейтинг: {label}")}'
+        f'{archive}'
         '<p><a href="/">Все категории рейтинга</a></p>'
         "</main></div>"
     )
@@ -380,6 +393,10 @@ def category_html(
     archive_week = week if week != latest else None
     category_path = f"/category/{category}"
     canonical_path = f"{category_path}?week={archive_week}" if archive_week else category_path
+    archive_links = [
+        (category_path if published == latest else f"{category_path}?week={published}", _week_label(published))
+        for published in weeks
+    ]
     week_links = []
     if weeks:
         index = weeks.index(archive_week) if archive_week else 0
@@ -391,11 +408,11 @@ def category_html(
     data_key = f"category:{category}" + (f":{week}" if week else "")
     return _page_html(
         index_html,
-        body=category_prerender(category, label, ranking, week_links),
+        body=category_prerender(category, label, ranking, week_links, archive_links, canonical_path),
         title=title,
         description=description,
         canonical=f"{SITE_URL}{canonical_path}",
-        initial_data={data_key: ranking, "publishedWeeks": weeks},
+        initial_data={data_key: ranking, f"publishedWeeks:{category}": weeks},
     )
 
 

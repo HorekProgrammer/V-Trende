@@ -5,7 +5,7 @@ import re
 from datetime import date
 from typing import Annotated
 
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Response, status
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -36,6 +36,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 install_request_logging(app)
+
+
+@app.middleware("http")
+async def exclude_api_from_index(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["X-Robots-Tag"] = "noindex"
+    return response
 
 
 def database():
@@ -158,7 +166,7 @@ def health():
 
 @app.get("/sitemap.xml", include_in_schema=False)
 def sitemap(conn: Db):
-    content = sitemap_xml(repository.sitemap_trend_ids(conn))
+    content = sitemap_xml(*repository.sitemap_entries(conn))
     return Response(content=content, media_type="application/xml")
 
 
@@ -174,7 +182,7 @@ def web_home(conn: Db):
 def web_category(category: str, conn: Db, week: list[str] = Query(default=[])):
     if category not in repository.CATEGORY_LABELS:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Категория не найдена.")
-    weeks = repository.weeks(conn)
+    weeks = repository.weeks(conn, category)
     if week and (len(week) != 1 or week[0] not in weeks):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Неделя не найдена.")
     selected_week = date.fromisoformat(week[0]) if week else None
@@ -224,9 +232,13 @@ def require_week(conn, week: date | None) -> None:
 
 
 @app.get("/api/v1/weeks")
-def get_weeks(conn: Db):
+def get_weeks(conn: Db, category: str | None = Query(None)):
     """Доступные недели, от новой к старой: для переключателя на сайте."""
-    return repository.weeks(conn)
+    if category is None:
+        return repository.weeks(conn)
+    if category not in repository.CATEGORY_LABELS:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Категория не найдена.")
+    return repository.weeks(conn, category)
 
 
 @app.get("/api/v1/categories")

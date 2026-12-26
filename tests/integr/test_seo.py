@@ -1,5 +1,6 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import json
+import re
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -68,6 +69,43 @@ class SeoDocumentTests(unittest.TestCase):
         self.assertIn("Allow: /", content)
         self.assertIn("Disallow: /api/", content)
         self.assertIn(f"Sitemap: {SITE_URL}/sitemap.xml", content)
+        rules = [
+            (kind == "Allow", path)
+            for kind, path in (line.split(": ", 1) for line in content.splitlines() if ": " in line)
+            if kind in {"Allow", "Disallow"}
+        ]
+        for path, expected in {
+            "/trend/8634": True,
+            "/api/v1/trends/8634": True,
+            "/api/v1/trends/8599?week=2026-12-14": True,
+            "/api/v1/weeks?category=music": True,
+            "/api/v1/feed": True,
+            "/api/v1/feed?week=2026-12-14": True,
+            "/api/v1/categories/games/trends?sort=popular&limit=100": True,
+            "/api/v1/categories/movies/trends": True,
+            "/api/v1/internal/publish-rankings": False,
+            "/api/v1/auth/me": False,
+            "/api/v1/admin": False,
+            "/api/v1/weeks-private": False,
+        }.items():
+            with self.subTest(path=path):
+                matches = [
+                    (len(rule), allow) for allow, rule in rules
+                    if re.match(re.escape(rule.removesuffix("$")).replace(r"\*", ".*")
+                                + ("$" if rule.endswith("$") else ""), path)
+                ]
+                self.assertEqual(max(matches)[1], expected)
+
+    @patch("backend.app.repository.trend", return_value={"key": "8634"})
+    def test_api_responses_have_noindex(self, trend):
+        client = TestClient(app)
+        response = client.get("/api/v1/trends/8634")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Robots-Tag"], "noindex")
+        trend.return_value = None
+        response = client.get("/api/v1/trends/999999")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.headers["X-Robots-Tag"], "noindex")
 
     def test_sitemap_contains_only_public_absolute_urls(self):
         root = ElementTree.fromstring(sitemap_xml([7, 42]))
@@ -92,13 +130,32 @@ class SeoDocumentTests(unittest.TestCase):
         )
         self.assertNotIn(b"lastmod", sitemap_xml([7]))
 
-    @patch("backend.app.repository.sitemap_trend_ids", return_value=[11, 12])
-    def test_sitemap_endpoint_has_xml_content_type(self, trend_ids):
+    @patch("backend.app.repository.sitemap_entries")
+    def test_sitemap_endpoint_serializes_only_known_dates(self, entries):
+        publication = datetime(2026, 12, 21, 0, 0, tzinfo=timezone(timedelta(hours=3)))
+        entries.return_value = ([11, 12], {
+            "/": publication,
+            "/category/music": publication,
+            "/trend/11": publication,
+        })
         response = TestClient(app).get("/sitemap.xml")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-type"], "application/xml")
-        self.assertIn("https://vcharte.com/trend/11", response.text)
-        trend_ids.assert_called_once()
+        self.assertNotIn("X-Robots-Tag", response.headers)
+        ns = {"s": SITEMAP_NAMESPACE}
+        actual = {
+            url.findtext("s:loc", namespaces=ns): url.findtext("s:lastmod", namespaces=ns)
+            for url in ElementTree.fromstring(response.content).findall("s:url", ns)
+        }
+        self.assertEqual(set(actual), {
+            *(f"{SITE_URL}{path}" for path in PUBLIC_PATHS),
+            f"{SITE_URL}/trend/11", f"{SITE_URL}/trend/12",
+        })
+        self.assertEqual(
+            {path: value for path, value in actual.items() if value is not None},
+            {f"{SITE_URL}{path}": "2026-12-20T21:00:00+00:00" for path in entries.return_value[1]},
+        )
+        entries.assert_called_once()
 
     def test_home_prerender_contains_real_ranking_and_safe_initial_data(self):
         rendered = spa_html(INDEX_HTML, FEED)
@@ -125,6 +182,7 @@ class SeoDocumentTests(unittest.TestCase):
         response = TestClient(app).get("/web/home")
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.headers["content-type"].startswith("text/html"))
+        self.assertNotIn("X-Robots-Tag", response.headers)
         self.assertIn("Настоящий лидер", response.text)
         self.assertIn("<h1>", response.text)
         self.assertIn('<a class="seo-ranking-link" href="/trend/7">', response.text)
@@ -136,7 +194,7 @@ class SeoDocumentTests(unittest.TestCase):
         ranking = {"weekStart": "2026-11-16", "items": FEED["global"]}
         rendered = category_html(INDEX_HTML, "games", "Игры", ranking, weeks=PUBLISHED_WEEKS)
         self.assertEqual(initial_data(rendered), {
-            "category:games": ranking, "publishedWeeks": PUBLISHED_WEEKS,
+            "category:games": ranking, "publishedWeeks:games": PUBLISHED_WEEKS,
         })
         self.assertIn("<h1>Игры</h1>", rendered)
         self.assertIn("Настоящий лидер", rendered)
@@ -281,6 +339,10 @@ class SeoDocumentTests(unittest.TestCase):
             with self.subTest(category=category):
                 current = client.get(route)
                 self.assertIn(f'href="{path}?week=2026-11-16"', current.text)
+                archive = current.text.split('<nav aria-label="Архив по неделям">', 1)[1].split("</nav>", 1)[0]
+                self.assertIn(f'href="{path}" aria-current="page"', archive)
+                self.assertIn(f'href="{path}?week=2026-11-09"', archive)
+                self.assertEqual(archive.count("<a "), 3)
                 middle = client.get(f"{route}?week=2026-11-16")
                 self.assertEqual(middle.status_code, 200)
                 self.assertEqual(category_trends.call_args.kwargs["week"], date(2026, 11, 16))
@@ -288,6 +350,7 @@ class SeoDocumentTests(unittest.TestCase):
                 self.assertIn(f'rel="canonical" href="{SITE_URL}{path}?week=2026-11-16"', middle.text)
                 self.assertIn(f'href="{path}?week=2026-11-09"', middle.text)
                 self.assertIn(f'href="{path}">Следующая неделя', middle.text)
+                self.assertIn(f'href="{path}?week=2026-11-16" aria-current="page"', middle.text)
                 self.assertNotIn("?week=2026-11-30", middle.text)
                 self.assertNotIn("2026-11-23", middle.text)
                 oldest = client.get(f"{route}?week=2026-11-09")
@@ -297,6 +360,13 @@ class SeoDocumentTests(unittest.TestCase):
                 self.assertIn(f'rel="canonical" href="{SITE_URL}{path}"', latest_alias.text)
                 for query in ("week=2026-11-23", "week=invalid", "week=", "week=2026-11-16&week=2026-11-09"):
                     self.assertEqual(client.get(f"{route}?{query}").status_code, 404)
+
+    @patch("backend.app.repository.weeks", return_value=PUBLISHED_WEEKS)
+    def test_api_exposes_published_weeks_for_requested_category(self, weeks):
+        response = TestClient(app).get("/api/v1/weeks?category=movies")
+        self.assertEqual(response.json(), PUBLISHED_WEEKS)
+        self.assertEqual(weeks.call_args.args[1], "movies")
+        self.assertEqual(TestClient(app).get("/api/v1/weeks?category=unknown").status_code, 404)
 
     @patch("backend.app.repository.published_trend_exists")
     def test_legacy_redirects_go_directly_to_published_canonical(self, exists):

@@ -111,7 +111,7 @@ class MigrationTests(DatabaseTestCase):
         self.conn.execute((MIGRATIONS_DIR / "001_init.sql").read_text(encoding="utf-8"))
         self.assertEqual(
             migrate(self.conn, baseline="001"),
-            ["002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013", "014", "015", "016", "017", "018", "019", "020", "021", "022", "023", "026"],
+            ["002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013", "014", "015", "016", "017", "018", "019", "020", "021", "022", "023", "026", "027"],
         )
 
     def test_genres_are_seeded_and_category_is_enforced(self):
@@ -140,6 +140,67 @@ class MigrationTests(DatabaseTestCase):
                 "INSERT INTO trend_genres (trend_id, genre_id, category, position) VALUES (%s, %s, 'music', 3)",
                 (trend_id, rpg),
             )
+
+
+class SitemapRevisionTests(DatabaseTestCase):
+    def test_only_content_changes_update_revision_dates(self):
+        from backend.repository import sitemap_entries
+
+        def music_week(week, entries):
+            for source in ("zvuk", "vk"):
+                self.load(build_payload(source, entries, week=week))
+
+        music_week(W1, tracks((1, 1)))
+        self.assertEqual(sitemap_entries(self.conn), ([], {}))
+        before_publication = self.scalar("SELECT clock_timestamp()")
+        self.refresh()
+        trend_ids, published = sitemap_entries(self.conn)
+        self.assertEqual(len(trend_ids), 1)
+        trend_id = trend_ids[0]
+        trend_path = f"/trend/{trend_id}"
+        self.assertEqual(set(published), {"/", "/category/music", trend_path})
+        self.assertTrue(all(date >= before_publication for date in published.values()))
+
+        self.refresh()
+        self.assertEqual(sitemap_entries(self.conn)[1], published)
+
+        music_week(W2, tracks((1, 2)))
+        self.refresh()
+        archived = sitemap_entries(self.conn)[1]
+        self.assertGreater(archived[trend_path], published[trend_path])
+        self.assertGreater(archived["/category/music"], published["/category/music"])
+        self.assertGreater(archived["/"], published["/"])
+
+        key = self.scalar("SELECT match_key FROM trends WHERE id = %s", (trend_id,))
+        self.load({"type": "search_stats", "week_start": W1.isoformat(), "entries": [
+            {"category": "music", "match_key": key, "query": "q", "search_count": 250},
+        ]})
+        self.refresh()
+        corrected = sitemap_entries(self.conn)[1]
+        self.assertGreater(corrected[trend_path], archived[trend_path])
+        self.assertEqual(corrected["/"], archived["/"])
+        self.assertEqual(corrected["/category/music"], archived["/category/music"])
+
+        self.conn.execute("UPDATE trends SET title = title || ' (edit)' WHERE id = %s", (trend_id,))
+        edited = sitemap_entries(self.conn)[1]
+        self.assertGreater(edited.pop(trend_path), corrected.pop(trend_path))
+        self.assertEqual(edited, corrected)
+
+        genre = self.scalar("SELECT min(id) FROM genres WHERE category = 'music'")
+        self.conn.execute(
+            "INSERT INTO trend_genres (trend_id, genre_id, category, position) VALUES (%s, %s, 'music', 1)",
+            (trend_id, genre),
+        )
+        with_genre = sitemap_entries(self.conn)[1]
+        with self.conn.transaction():
+            self.conn.execute("DELETE FROM trend_genres WHERE trend_id = %s", (trend_id,))
+            self.conn.execute(
+                "INSERT INTO trend_genres (trend_id, genre_id, category, position) VALUES (%s, %s, 'music', 1)",
+                (trend_id, genre),
+            )
+        self.assertEqual(sitemap_entries(self.conn)[1], with_genre)
+        self.conn.execute("UPDATE genres SET name = name || ' (edit)' WHERE id = %s", (genre,))
+        self.assertGreater(sitemap_entries(self.conn)[1][trend_path], with_genre[trend_path])
 
 
 class LoaderTests(DatabaseTestCase):
@@ -499,8 +560,9 @@ class RankingTests(DatabaseTestCase):
         unpublished_id = self.scalar("SELECT id FROM trends WHERE title = 'Трек 3'")
         self.assertTrue(repository.published_trend_exists(self.conn, trend_id))
         self.assertFalse(repository.published_trend_exists(self.conn, unpublished_id))
-        self.assertIn(trend_id, repository.sitemap_trend_ids(self.conn))
-        self.assertNotIn(unpublished_id, repository.sitemap_trend_ids(self.conn))
+        sitemap_ids, _ = repository.sitemap_entries(self.conn)
+        self.assertIn(trend_id, sitemap_ids)
+        self.assertNotIn(unpublished_id, sitemap_ids)
 
         latest = repository.trend(self.conn, trend_id)
         historical = repository.trend(self.conn, trend_id, W1)

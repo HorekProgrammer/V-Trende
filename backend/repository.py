@@ -1,6 +1,7 @@
 """Queries and response mapping for the public API."""
 
 from collections import defaultdict
+from datetime import datetime
 
 CATEGORY_LABELS = {
     "music": "Музыка",
@@ -40,11 +41,13 @@ def _row(cursor) -> dict | None:
     return dict(zip(columns, value)) if value is not None else None
 
 
-def weeks(conn) -> list[str]:
+def weeks(conn, category: str | None = None) -> list[str]:
     """Недели, за которые опубликован рейтинг, от новой к старой."""
-    rows = conn.execute(
-        "SELECT DISTINCT week_start FROM mv_category_rank ORDER BY week_start DESC"
-    ).fetchall()
+    query = "SELECT DISTINCT week_start FROM mv_category_rank"
+    if category is None:
+        rows = conn.execute(query + " ORDER BY week_start DESC").fetchall()
+    else:
+        rows = conn.execute(query + " WHERE category = %s ORDER BY week_start DESC", (category,)).fetchall()
     return [row[0].isoformat() for row in rows]
 
 
@@ -173,14 +176,25 @@ def main_trends(conn, limit: int, offset: int, week=None) -> dict:
     return {"items": [card(row) for row in rows], "limit": limit, "offset": offset}
 
 
-def sitemap_trend_ids(conn) -> list[int]:
-    """Trend pages that exist in at least one published weekly ranking."""
-    return [
-        row[0]
-        for row in conn.execute(
-            "SELECT DISTINCT trend_id FROM mv_category_rank ORDER BY trend_id"
-        ).fetchall()
-    ]
+def sitemap_entries(conn) -> tuple[list[int], dict[str, datetime]]:
+    """Return published trend IDs and known revision dates in one snapshot."""
+    rows = conn.execute(
+        """SELECT NULL::BIGINT, path, last_modified
+           FROM sitemap_rank_revisions
+           WHERE path NOT LIKE '/trend/%'
+           UNION ALL
+           SELECT published.trend_id, '/trend/' || published.trend_id,
+                  greatest(r.last_modified, c.last_modified)
+           FROM (SELECT DISTINCT trend_id FROM mv_category_rank) published
+           JOIN trends t ON t.id = published.trend_id
+           LEFT JOIN sitemap_rank_revisions r ON r.path = '/trend/' || published.trend_id
+           LEFT JOIN sitemap_characteristic_revisions c ON c.trend_id = published.trend_id
+           ORDER BY 1 NULLS FIRST"""
+    ).fetchall()
+    return (
+        [trend_id for trend_id, _, _ in rows if trend_id is not None],
+        {path: changed_at for _, path, changed_at in rows if changed_at is not None},
+    )
 
 
 def published_trend_exists(conn, trend_id: int) -> bool:

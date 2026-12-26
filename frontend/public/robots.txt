@@ -1,6 +1,13 @@
 User-agent: *
 Allow: /
 Disallow: /api/
+Allow: /api/v1/feed$
+Allow: /api/v1/feed?*
+Allow: /api/v1/weeks$
+Allow: /api/v1/weeks?*
+Allow: /api/v1/categories/*/trends$
+Allow: /api/v1/categories/*/trends?*
+Allow: /api/v1/trends/
 Disallow: /auth
 Disallow: /login
 
