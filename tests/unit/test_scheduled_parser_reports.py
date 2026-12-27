@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from threading import Event
 from unittest.mock import Mock, patch
+import pytest
 
 from parser import run_all, telegram_status, weekly_status
 
@@ -57,6 +58,25 @@ def test_telegram_wordstat_counts_include_previously_saved_entries():
 
     assert "✅ Wordstat · треки, фильмы, игры · 632/632" in message
     assert "⏳ Wordstat · стримеры · 130/135" in message
+
+
+@pytest.mark.parametrize(("chart_state", "stages", "expected"), [
+    ("missing", (("twitch", "запуск…"), ("twitch", "прогресс: 88/135")), "⏳ TwitchTracker · 88/135"),
+    ("failed", (("twitch", "прогресс: 88/135"),), "❌ TwitchTracker · 88/135"),
+    ("success", (), "✅ TwitchTracker · 135/135"),
+    ("success", (("twitch", "прогресс: 88/135"),), "✅ TwitchTracker · 135/135"),
+])
+def test_telegram_twitch_progress_and_saved_total(chart_state, stages, expected):
+    week = date(2026, 12, 28)
+    run = weekly_status.PrepareRun(datetime(2026, 12, 27, 21), None, None, (), stages=stages)
+    with patch.object(weekly_status, "latest_prepare", return_value=run), \
+            patch.object(weekly_status, "chart_states", return_value={"twitch": (chart_state, None)}), \
+            patch.object(weekly_status, "wordstat_progress", return_value={}), \
+            patch.object(weekly_status, "twitch_saved_channels", return_value=135) as saved:
+        message = telegram_status.render_progress(week)
+
+    assert expected in message
+    assert saved.call_count == int(chart_state == "success")
 
 
 def test_callback_edits_original_message_and_keeps_button(tmp_path):
