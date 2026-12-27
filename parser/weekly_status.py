@@ -117,6 +117,23 @@ def auxiliary_states(week: date) -> dict[str, int]:
     return {"whatstat": whatstat, "wordstat": wordstat}
 
 
+def wordstat_progress(week: date) -> dict[str, tuple[int, int]]:
+    """Count saved and eligible Wordstat entries for the whole chart week."""
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT CASE WHEN t.category = 'streamers' THEN 'wordstat_streamers'
+                           ELSE 'wordstat_content' END AS stage,
+                      COUNT(s.trend_id), COUNT(*)
+               FROM (SELECT DISTINCT trend_id FROM v_chart_entries WHERE week_start = %s) e
+               JOIN trends t ON t.id = e.trend_id
+               LEFT JOIN trend_search_stats s ON s.week_start = %s AND s.trend_id = e.trend_id
+               WHERE t.category IN ('music', 'movies', 'games', 'streamers')
+               GROUP BY stage""",
+            (week, week),
+        ).fetchall()
+    return {stage: (saved, total) for stage, saved, total in rows}
+
+
 def twitch_saved_channels(week: date) -> int:
     with connect() as conn:
         return conn.execute(

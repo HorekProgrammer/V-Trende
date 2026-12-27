@@ -1,8 +1,8 @@
-from datetime import date
+from datetime import date, datetime
 from threading import Event
 from unittest.mock import Mock, patch
 
-from parser import run_all, telegram_status
+from parser import run_all, telegram_status, weekly_status
 
 
 def test_scheduled_wordstat_runs_with_twitch_and_then_collects_streamers():
@@ -39,6 +39,24 @@ def test_scheduled_wordstat_runs_with_twitch_and_then_collects_streamers():
         assert run_all.main(["--save", "--defer-publish", "--parallel-wordstat", "--week", str(week)]) == 0
     assert chart_order == ["vk", "steam", "twitch"]
     assert batches.call_count == 2
+
+
+def test_telegram_wordstat_counts_include_previously_saved_entries():
+    week = date(2026, 12, 28)
+    run = weekly_status.PrepareRun(
+        datetime(2026, 12, 27, 22, 32), None, None, (),
+        stages=(("wordstat_content", "прогресс: 0/0"), ("wordstat_content", "OK"),
+                ("wordstat_streamers", "запуск…"), ("wordstat_streamers", "прогресс: 3/8")),
+    )
+    with patch.object(weekly_status, "latest_prepare", return_value=run), \
+            patch.object(weekly_status, "chart_states", return_value={}), \
+            patch.object(weekly_status, "wordstat_progress", return_value={
+                "wordstat_content": (632, 632), "wordstat_streamers": (130, 135),
+            }):
+        message = telegram_status.render_progress(week)
+
+    assert "✅ Wordstat · треки, фильмы, игры · 632/632" in message
+    assert "⏳ Wordstat · стримеры · 130/135" in message
 
 
 def test_callback_edits_original_message_and_keeps_button(tmp_path):
