@@ -24,6 +24,10 @@ DEFAULT_PERSON_CONFIDENCE = 0.75
 RETRIES = 3
 
 
+class InvalidClassification(RuntimeError):
+    """DeepSeek answered, but the classification failed validation."""
+
+
 def _settings() -> dict:
     return {**dotenv_values(ENV_FILE, encoding="utf-8-sig", interpolate=False), **os.environ}
 
@@ -183,7 +187,7 @@ def fetch_page_markdown(url: str, *, timeout: float = 30) -> str:
 
 def _validate_classification(item: dict, expected_slugs: set[str], checked_at: str) -> tuple[str, dict]:
     if not isinstance(item, dict):
-        raise RuntimeError("DeepSeek returned an invalid channel classification.")
+        raise InvalidClassification("DeepSeek returned an invalid channel classification.")
     slug = str(item.get("slug", "")).lower()
     channel_type = item.get("type")
     owner_kind = item.get("owner_kind")
@@ -197,16 +201,16 @@ def _validate_classification(item: dict, expected_slugs: set[str], checked_at: s
         or channel_type not in ALLOWED_TYPES
         or owner_kind not in ALLOWED_OWNER_KINDS
     ):
-        raise RuntimeError("DeepSeek returned an unexpected channel classification.")
+        raise InvalidClassification("DeepSeek returned an unexpected channel classification.")
     expected_type = {
         "individual": "person",
         "organization": "studio",
         "unknown": "unknown",
     }[owner_kind]
     if channel_type != expected_type:
-        raise RuntimeError(f"DeepSeek returned an inconsistent classification for {slug}.")
+        raise InvalidClassification(f"DeepSeek returned an inconsistent classification for {slug}.")
     if not 0 <= confidence <= 1 or not isinstance(reason, str) or not reason.strip():
-        raise RuntimeError(f"DeepSeek returned an incomplete classification for {slug}.")
+        raise InvalidClassification(f"DeepSeek returned an incomplete classification for {slug}.")
     urls = item.get("evidence_urls", [])
     if not isinstance(urls, list):
         urls = []
@@ -232,6 +236,25 @@ def _classify_batch(channels: list[dict], api_key: str, model: str, timeout: flo
             "search_results": _search_channel(channel, api_key, timeout),
         })
 
+    try:
+        return _classify_results(supplied, api_key, model, timeout, checked_at)
+    except InvalidClassification:
+        # Reuse the search results and retry smaller groups only for malformed replies.
+        result = {}
+        size = 2 if len(supplied) > 2 else 1
+        for start in range(0, len(supplied), size):
+            batch = supplied[start:start + size]
+            try:
+                result.update(_classify_results(batch, api_key, model, timeout, checked_at))
+            except InvalidClassification:
+                if len(batch) == 1:
+                    raise
+                for channel in batch:
+                    result.update(_classify_results([channel], api_key, model, timeout, checked_at))
+        return result
+
+
+def _classify_results(supplied, api_key, model, timeout, checked_at) -> dict[str, dict]:
     prompt = f"""Classify every Twitch channel using the supplied current web search results.
 Types:
 - person: the account belongs to and represents one specific individual streamer or commentator;
@@ -262,15 +285,17 @@ Data: {json.dumps(supplied, ensure_ascii=False, separators=(',', ':'))}"""
         content = response["choices"][0]["message"]["content"]
         items = json.loads(content)["results"]
     except (IndexError, KeyError, TypeError, json.JSONDecodeError):
-        raise RuntimeError("DeepSeek returned an invalid classification response.") from None
+        raise InvalidClassification("DeepSeek returned an invalid classification response.") from None
     if not isinstance(items, list):
-        raise RuntimeError("DeepSeek returned an invalid classification list.")
+        raise InvalidClassification("DeepSeek returned an invalid classification list.")
 
-    expected = {channel["_slug"].lower() for channel in channels}
+    expected = {channel["slug"].lower() for channel in supplied}
     result = dict(_validate_classification(item, expected, checked_at) for item in items)
+    if len(result) != len(items):
+        raise InvalidClassification("DeepSeek returned duplicate channel classifications.")
     if set(result) != expected:
         missing = ", ".join(sorted(expected - set(result)))
-        raise RuntimeError(f"DeepSeek did not classify all channels: {missing}.")
+        raise InvalidClassification(f"DeepSeek did not classify all channels: {missing}.")
     return result
 
 
