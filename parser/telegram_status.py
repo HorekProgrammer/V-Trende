@@ -122,7 +122,7 @@ def announce(week, log_dir):
 
 
 def render_progress(week):
-    from parser.weekly_status import chart_states, latest_prepare
+    from parser.weekly_status import chart_states, latest_prepare, wordstat_progress
 
     run = latest_prepare()
     if not run or run.week != week:
@@ -134,6 +134,9 @@ def render_progress(week):
             counts[name] = value.split()[-1]
         else:
             stages[name] = value
+    for key in ("wordstat_content", "wordstat_streamers"):
+        counts.pop(key, None)
+    counts.update({key: f"{saved}/{total}" for key, (saved, total) in wordstat_progress(week).items()})
     errors = dict(run.errors)
     title = {None: "▶ Сбор идёт", 0: "✅ Сбор завершён"}.get(run.code, "❌ Сбор завершился с ошибкой")
     lines = [f"{title} · неделя с {week:%d.%m}"]
