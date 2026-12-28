@@ -18,6 +18,39 @@ def channel(position: int) -> dict:
 
 
 class TwitchClassifierTests(unittest.TestCase):
+    @patch("parser.twitch.channel_classifier._settings", return_value={"DEEPSEEK_API": "test"})
+    @patch("parser.twitch.channel_classifier._search_channel", return_value=[])
+    @patch("parser.twitch.channel_classifier._post_json")
+    def test_invalid_reply_retries_smaller_batches_without_repeating_search(self, post, search, settings):
+        def reply(*positions):
+            results = [
+                {"slug": f"channel_{n}", "owner_kind": "individual", "type": "person",
+                 "confidence": 0.9, "reason": "Personal channel."}
+                for n in positions
+            ]
+            return {"choices": [{"message": {"content": json.dumps({"results": results})}}]}
+
+        post.side_effect = [{}, reply(1), reply(1), reply(2), reply(3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "types.json"
+            channels = [channel(i) for i in range(1, 4)]
+            result = classify_channels(channels, cache_path=path)
+            self.assertEqual(set(result), {"channel_1", "channel_2", "channel_3"})
+            self.assertEqual(classify_channels(channels, cache_path=path), result)
+        self.assertEqual(search.call_count, 3)
+        self.assertEqual(post.call_count, 5)
+
+    @patch("parser.twitch.channel_classifier._settings", return_value={"DEEPSEEK_API": "test"})
+    @patch("parser.twitch.channel_classifier._search_channel", return_value=[])
+    @patch("parser.twitch.channel_classifier._post_json", return_value={})
+    def test_persistent_malformed_response_is_bounded_and_not_cached(self, post, search, settings):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "types.json"
+            with self.assertRaisesRegex(RuntimeError, "invalid classification response"):
+                classify_channels([channel(1)], cache_path=path)
+            self.assertFalse(path.exists())
+        self.assertEqual(post.call_count, 2)
+
     @patch("parser.twitch.channel_classifier._settings")
     @patch("parser.twitch.channel_classifier._post_json")
     def test_classifies_channel_and_reuses_persistent_cache(self, post_json, settings):
